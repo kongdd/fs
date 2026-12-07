@@ -115,13 +115,7 @@ pub fn build_indexes(
         }
     }
     for (idx, folder, root) in &selected {
-        // An ancestor selection already covers all selected descendants in the same DB.
-        if selected.iter().any(|(other, ancestor, _)| {
-            other.name == idx.name && ancestor != folder && folder.starts_with(ancestor)
-        }) {
-            continue;
-        }
-        if folder == root {
+        if folder == root && !idx.database.is_file() {
             build_one(idx, progress, jobs)?;
         } else {
             let _lock = lock_database(&idx.database)?;
@@ -131,6 +125,28 @@ pub fn build_indexes(
                 crate::index_builder::update_with_jobs(idx, Some(&scope), progress, jobs.into())?;
             report.log_timings(start.elapsed());
         }
+    }
+    Ok(())
+}
+
+/// Rescan the parents after an external move, even when one is outside the index.
+pub fn refresh_moved(cfg: &Config, source: &Path, target: Option<&Path>, jobs: u16) -> Result<()> {
+    let mut seen = Vec::new();
+    let mut errors = Vec::new();
+    for path in std::iter::once(source).chain(target) {
+        let parent = path.parent().context("moved path has no parent")?;
+        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        let parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        if seen.contains(&parent) {
+            continue;
+        }
+        if let Err(error) = build_indexes(cfg, &[], std::slice::from_ref(&parent), false, true, jobs) {
+            errors.push(format!("{}: {error:#}", parent.display()));
+        }
+        seen.push(parent);
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
     }
     Ok(())
 }

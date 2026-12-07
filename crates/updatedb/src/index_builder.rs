@@ -925,7 +925,7 @@ pub fn update_with_exclusions(
             r.get(0)
         })
         .optional()?;
-    if scope.is_some() && old_key.as_ref() != Some(&key) {
+    if scope.is_some_and(|scope| scope != idx.root) && old_key.as_ref() != Some(&key) {
         bail!("root or directory exclusions changed; run a full index update before --folder");
     }
     let filters_changed = old_key.as_ref() != Some(&key);
@@ -1062,7 +1062,8 @@ pub fn update_with_exclusions(
         if let Some(previous) = previous {
             visited.insert(previous.id);
         }
-        if !force
+        // An explicit folder refresh must see renames even when its stamp is unchanged.
+        if !force && !(scope.is_some() && directory == scan_root)
             && previous.is_some_and(|previous| {
                 !refilter.contains(&previous.id) && stamp_matches(&previous.stamp, &before)
             })

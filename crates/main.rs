@@ -217,6 +217,14 @@ enum IndexAction {
         #[arg(long = "index", num_args = 1.., value_delimiter = ',', conflicts_with = "names")]
         indexes: Vec<String>,
     },
+    /// Refresh indexes after an external file or directory move; do not move anything.
+    Moved {
+        /// Original path, which may no longer exist.
+        #[arg(conflicts_with = "folders")]
+        source: PathBuf,
+        /// New path, if known.
+        target: Option<PathBuf>,
+    },
     /// Initialize missing databases only; leave existing databases unchanged.
     Init { names: Vec<String> },
     /// Inspect configured indexes.
@@ -283,6 +291,13 @@ fn run() -> Result<()> {
                         bail!("index names cannot be combined with --folder");
                     }
                     if indexes.is_empty() { names } else { indexes }
+                }
+                Some(IndexAction::Moved { source, target }) => {
+                    let engine = resolve_engine(engine, cfg.engine.as_deref())?;
+                    if !matches!(engine, IndexEngine::Rust) {
+                        bail!("updatedb moved requires the Rust index engine");
+                    }
+                    return indexer::refresh_moved(&cfg, &source, target.as_deref(), jobs);
                 }
                 Some(IndexAction::Init { names }) => {
                     if !folders.is_empty() {

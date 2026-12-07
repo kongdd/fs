@@ -224,6 +224,44 @@ fn scoped_updates_limits_and_offline_queries() {
 }
 
 #[test]
+fn refresh_after_external_moves_ignores_reused_parent_stamps() {
+    let fixture = Fixture::new();
+    let idx = &fixture.cfg.index[0];
+    let stamp_as_current = |parents: &[&str]| {
+        let db = rusqlite::Connection::open(&idx.database).unwrap();
+        for parent in parents {
+            let stamp = fs_locate::platform::directory_stamp(&fs::metadata(idx.root.join(parent)).unwrap());
+            let path = path_bytes(std::path::Path::new(parent));
+            assert_eq!(db.execute("UPDATE directories SET stamp=? WHERE path=?", (stamp, path.as_ref())).unwrap(), 1);
+        }
+    };
+    let refresh = |source, target| fs_updatedb::indexer::refresh_moved(&fixture.cfg, source, target, 1).unwrap();
+
+    let source = idx.root.join("soil.nc");
+    let target = idx.root.join("nested/moved.nc");
+    fs::rename(&source, &target).unwrap();
+    stamp_as_current(&["", "nested"]);
+    refresh(&source, Some(&target));
+    assert!(fixture.query("soil.nc").is_empty());
+    assert_eq!(fixture.query("moved.nc"), [path_bytes(&target).into_owned()]);
+
+    let source = idx.root.join("nested");
+    let target = idx.root.join("renamed");
+    fs::rename(&source, &target).unwrap();
+    stamp_as_current(&[""]);
+    refresh(&source, Some(&target));
+    assert_eq!(fixture.query("rain.nc"), [path_bytes(&target.join("rain.nc")).into_owned()]);
+    assert!(!source.exists());
+    assert!(target.is_dir());
+
+    let source = target.join("moved.nc");
+    fs::rename(&source, fixture.base.join("outside.nc")).unwrap();
+    stamp_as_current(&["renamed"]);
+    refresh(&source, None);
+    assert!(fixture.query("moved.nc").is_empty());
+}
+
+#[test]
 fn statistics_match_paths_and_survive_offline_roots() {
     let fixture = Fixture::new();
     let idx = &fixture.cfg.index[0];

@@ -1,0 +1,56 @@
+# Mac query with local database copies: fs -c config/seach_fast.toml locate soil
+# Query only: use updatedb_nas.toml / updatedb_mac.toml for indexing.
+# Database formats are detected from their headers; no engine setting is needed.
+# Mount NAS /volume1/CMIP6 at /mnt/z before querying.
+# For Rust indexes, set each root to this computer's local mount point.
+# Relative index paths are resolved against this root.
+
+[[index]]
+name = "mac"
+root = "/"
+database = "/Users/kongdd/.config/fs/mac.db"
+
+# [[index]]
+# name = "win_d"
+# root = "/share/d"
+# database = "/Users/kongdd/.config/fs/win_d.db"
+
+# [[index]]
+# name = "win_e"
+# root = "/share/e"
+# database = "/Users/kongdd/.config/fs/win_e.db"
+
+# [[index]]
+# name = "win_f"
+# root = "/share/f"
+# database = "/Users/kongdd/.config/fs/win_f.db"
+
+[[index]]
+name = "cmip6"
+# root = "/volume1/CMIP6"
+root = "/mnt/z"
+database = "/Users/kongdd/.config/fs/cmip6.db"
+
+[[index]]
+name = "github"
+root = "/mnt/z/GitHub"
+# root = "/volume1/CMIP6/GitHub"
+database = "/Users/kongdd/.config/fs/github.db"
+
+[[index]]
+name = "github_ssd"
+# root = "/volume2/GitHub"
+root = "/mnt/x"
+database = "/Users/kongdd/.config/fs/github_ssd.db"
+
+[[index]]
+name = "researches"
+# root = "/volume1/Researches"
+root = "/mnt/y"
+database = "/Users/kongdd/.config/fs/researches.db"
+
+[[index]]
+name = "cug-hydro"
+# root = "/volume1/CUG-hydro"
+root = "/mnt/o"
+database = "/Users/kongdd/.config/fs/cug-hydro.db"

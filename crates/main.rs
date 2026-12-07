@@ -1,5 +1,5 @@
 use fs_locate::{config, ignore, index_search, platform, search, stats, ui};
-use fs_updatedb::indexer;
+use fs_updatedb::{index_builder, indexer};
 
 use std::{
     env,
@@ -100,6 +100,14 @@ Examples:
     Ignore {
         #[command(subcommand)]
         action: ignore::IgnoreAction,
+    },
+
+    /// Move one file and update the index entries of both directories.
+    Mv {
+        /// File to move.
+        source: PathBuf,
+        /// Destination path, or an existing directory to move the file into.
+        target: PathBuf,
     },
 
     /// Check configuration and external dependencies.
@@ -337,6 +345,7 @@ fn run() -> Result<()> {
             let (_, path) = Config::load(cli.config.as_deref())?;
             ignore::run(&path, action)
         }
+        Commands::Mv { source, target } => move_command(cli.config.as_deref(), &source, &target),
         Commands::Config { action } => config_command(cli.config.as_deref(), action),
         Commands::Doctor => doctor(cli.config.as_deref()),
     }
@@ -345,9 +354,10 @@ fn run() -> Result<()> {
 fn config_role(command: &Commands) -> Option<ConfigRole> {
     match command {
         Commands::Index { .. } => Some(ConfigRole::Updatedb),
-        Commands::Search(_) | Commands::Stats(_) | Commands::Ignore { .. } => {
-            Some(ConfigRole::Locate)
-        }
+        Commands::Search(_)
+        | Commands::Stats(_)
+        | Commands::Ignore { .. }
+        | Commands::Mv { .. } => Some(ConfigRole::Locate),
         Commands::Config {
             action: ConfigAction::Engine { .. },
         } => Some(ConfigRole::Updatedb),
@@ -569,8 +579,8 @@ fn normalize_implicit_search(mut args: Vec<OsString>) -> Vec<OsString> {
         return args;
     }
     const COMMANDS: &[&str] = &[
-        "init", "updatedb", "index", "locate", "search", "stats", "ignore", "config", "doctor",
-        "help",
+        "init", "updatedb", "index", "locate", "search", "stats", "ignore", "config", "mv",
+        "doctor", "help",
     ];
 
     // Skip global options that may precede the command. This keeps both
@@ -616,6 +626,66 @@ fn init_config(raw_path: &str, force: bool) -> Result<()> {
     fs::write(&path, EXAMPLE_CONFIG)
         .with_context(|| format!("failed to write {}", path.display()))?;
     println!("wrote {}", path.display());
+    Ok(())
+}
+
+/// Move one file and patch the index entries of both directories.
+fn move_command(config: Option<&Path>, source: &Path, target: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)
+        .with_context(|| format!("cannot stat {}", source.display()))?;
+    if metadata.is_dir() {
+        bail!("fs mv moves a single file; run fs updatedb after moving a directory");
+    }
+    let target = if target.is_dir() {
+        target.join(source.file_name().context("source has no file name")?)
+    } else {
+        target.to_path_buf()
+    };
+    fs::rename(source, &target)
+        .with_context(|| format!("cannot move {} to {}", source.display(), target.display()))?;
+    ui::log(
+        ui::Tone::Success,
+        format_args!("moved {} -> {}", source.display(), target.display()),
+    );
+    match Config::load(config) {
+        Ok((cfg, _)) => update_indexes(&cfg, source, &target)?,
+        Err(error) => ui::log(
+            ui::Tone::Warning,
+            format_args!("index not updated: {error:#}"),
+        ),
+    }
+    Ok(())
+}
+
+/// Patch every index that stores the moved file.
+fn update_indexes(cfg: &Config, source: &Path, target: &Path) -> Result<()> {
+    let mut updated = 0;
+    for idx in &cfg.index {
+        let mut databases = vec![idx.update_database()];
+        if idx.search_database() != idx.update_database() {
+            databases.push(idx.search_database());
+        }
+        for database in databases {
+            if !database.is_file() || !index_search::is_rust_index(database)? {
+                continue;
+            }
+            let mut index = idx.clone();
+            index.database = database.to_path_buf();
+            if index_builder::move_entry(&index, source, target)? {
+                updated += 1;
+                ui::log(
+                    ui::Tone::Info,
+                    format_args!("{}: index updated ({})", idx.name, database.display()),
+                );
+            }
+        }
+    }
+    if updated == 0 {
+        ui::log(
+            ui::Tone::Warning,
+            format_args!("no index covers the moved path; run fs updatedb"),
+        );
+    }
     Ok(())
 }
 

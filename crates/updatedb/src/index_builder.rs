@@ -21,8 +21,11 @@ use std::{
 };
 mod directory_grams;
 mod incremental;
+mod mover;
 mod scan;
 use directory_grams::DirectoryGrams;
+
+pub use mover::move_entry;
 
 fn schema(connection: &Connection) -> Result<()> {
     connection.execute_batch(&format!(

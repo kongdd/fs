@@ -36,6 +36,15 @@ fn implicit_search_after_config_is_inserted() {
 }
 
 #[test]
+fn mv_is_a_command() {
+    let args = vec!["fs".into(), "mv".into(), "old".into(), "new".into()];
+    let args = normalize_implicit_search(args);
+    assert_eq!(args[1], "mv");
+    let cli = Cli::try_parse_from(["fs", "mv", "old", "new"]).unwrap();
+    assert!(matches!(cli.command, Commands::Mv { .. }));
+}
+
+#[test]
 fn updatedb_and_locate_are_canonical_commands() {
     let cli = parse_without_engine_env(&["fs", "updatedb"]);
     assert!(matches!(cli.command, Commands::Index { engine: None, .. }));

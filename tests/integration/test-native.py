@@ -35,10 +35,10 @@ with tempfile.TemporaryDirectory(prefix='fs-native-e2e-') as temporary:
     config = base / 'config.toml'
     config.write_text('[tools]\nplocate="/does/not/exist"\nupdatedb="/does/not/exist"\n[filters]\nexclude_dirs=["excluded"]\nexclude_extensions=["tmp"]\n[[index]]\nname="native"\nroot=' + json.dumps(str(root)) + '\ndatabase=' + json.dumps(str(base / 'index.db')) + '\n')
 
-    def run(*args, ok=True):
+    def run(*args, ok=True, cwd=None):
         if args[0] in ('index', 'updatedb') and '--engine' not in args:
             args = (*args, '--engine', 'rust')
-        result = subprocess.run([binary, '-c', str(config), *args], capture_output=True, timeout=30)
+        result = subprocess.run([binary, '-c', str(config), *args], cwd=cwd, capture_output=True, timeout=30)
         assert (result.returncode == 0) == ok, (args, result.stderr)
         if ok and args[0] in ('index', 'updatedb'):
             assert re.fullmatch(rb'total elapsed: \d+\.\d{2}s', result.stderr.splitlines()[-1]), result.stderr
@@ -140,6 +140,23 @@ with tempfile.TemporaryDirectory(prefix='fs-native-e2e-') as temporary:
     assert run('search', 'fresh.txt').stdout
     run('index', 'update', '--no-progress')
     assert run('search', 'fresh.txt').stdout == b''
+    # A single file move updates the index entries of both directories.
+    run('mv', 'renamed.nc', 'moved.nc', cwd=root / 'nested')
+    assert not (root / 'nested/renamed.nc').exists()
+    assert run('search', 'renamed.nc').stdout == b''
+    assert run('search', '-0', 'moved.nc').stdout == encoded(root / 'nested/moved.nc') + b'\0'
+    if sys.platform != 'win32':
+        # Resolve '..' after following the directory symlink, not before.
+        (root / 'nested/child').mkdir()
+        os.symlink('nested/child', root / 'via')
+        os.symlink('nested', root / 'alias')
+        (root / 'moved.nc').touch()
+        run('mv', 'via/../moved.nc', 'alias/linked.nc', cwd=root)
+        assert (root / 'moved.nc').exists()
+        assert not (root / 'nested/moved.nc').exists()
+        assert (root / 'nested/linked.nc').exists()
+        assert run('search', 'moved.nc').stdout == b''
+        assert run('search', '-0', 'linked.nc').stdout == encoded(root / 'nested/linked.nc') + b'\0'
     # Cached searches/statistics work while the source root is offline.
     expected_stats = run('stats', '-n10').stdout
     root.rename(base / 'offline')

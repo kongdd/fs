@@ -442,6 +442,29 @@ impl BlockReader {
     }
 }
 
+/// Names stored in one filename block, in block order. Maintenance path only:
+/// the search path decodes blocks in place.
+pub fn block_names(data: &[u8], size: i64, n: i64) -> Result<Vec<Vec<u8>>> {
+    let size = usize::try_from(size).context("corrupt filename block: negative size")?;
+    let n = usize::try_from(n).context("corrupt filename block: negative count")?;
+    if size == 0 || size > MAX_BLOCK_BYTES || n == 0 || n > BLOCK_SIZE {
+        bail!("corrupt filename block: invalid size or count");
+    }
+    let mut decompressor = zstd::bulk::Decompressor::new()?;
+    let mut decoded = Vec::with_capacity(size);
+    decompressor.decompress_to_buffer(data, &mut decoded)?;
+    if decoded.len() != size
+        || decoded.last() != Some(&0)
+        || decoded.iter().filter(|&&b| b == 0).count() != n
+    {
+        bail!("corrupt filename block: size or count mismatch");
+    }
+    Ok(decoded[..size - 1]
+        .split(|&b| b == 0)
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
 fn decode_block(
     decompressor: &mut zstd::bulk::Decompressor<'_>,
     decoded: &mut Vec<u8>,

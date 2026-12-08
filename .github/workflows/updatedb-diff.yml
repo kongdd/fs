@@ -24,12 +24,16 @@ jobs:
         run: |
           set -euo pipefail
           git worktree add --detach "$RUNNER_TEMP/fs-baseline" 8eeeb430b011ecdef053e137fa6cfb0c6ae9ea21
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/fs-target"
-          cargo build --manifest-path "$RUNNER_TEMP/fs-baseline/Cargo.toml" --locked --release --bin fs
-          cp "$CARGO_TARGET_DIR/release/fs" "$RUNNER_TEMP/fs-before"
-          cargo build --locked --release --bin fs
-          cp "$CARGO_TARGET_DIR/release/fs" "$RUNNER_TEMP/fs-after"
-          cargo test --locked --workspace --all-targets
+          cargo build --manifest-path "$RUNNER_TEMP/fs-baseline/Cargo.toml" --target-dir "$RUNNER_TEMP/fs-target-before" --locked --release --bin fs
+          cp "$RUNNER_TEMP/fs-target-before/release/fs" "$RUNNER_TEMP/fs-before"
+          cargo build --target-dir "$RUNNER_TEMP/fs-target-after" --locked --release --bin fs
+          cp "$RUNNER_TEMP/fs-target-after/release/fs" "$RUNNER_TEMP/fs-after"
+          sha256sum "$RUNNER_TEMP/fs-before" "$RUNNER_TEMP/fs-after"
+          if cmp -s "$RUNNER_TEMP/fs-before" "$RUNNER_TEMP/fs-after"; then
+            echo "ERROR: baseline and candidate binaries are identical" >&2
+            exit 1
+          fi
+          cargo test --target-dir "$RUNNER_TEMP/fs-target-after" --locked --workspace --all-targets
       - name: Compare incremental update performance
         shell: bash
         run: |

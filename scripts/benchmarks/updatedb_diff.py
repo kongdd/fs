@@ -101,6 +101,8 @@ def main():
                      for k, p in binaries.items()},
         "cases": {},
     }
+    if report["binaries"]["before"]["sha256"] == report["binaries"]["after"]["sha256"]:
+        raise ValueError("baseline and candidate binaries are identical")
     with tempfile.TemporaryDirectory(prefix="fs-diff-bench-", dir=parent) as tmp:
         base = Path(tmp)
         root = base / "files"
@@ -191,6 +193,11 @@ def main():
                             old.touch()
                         else:
                             new.rename(old)
+            if case == "rename_one":
+                after_writes = counters["after"]
+                assert after_writes["blocks.update"] == 1, after_writes
+                assert after_writes["blocks.insert"] == 0, after_writes
+                assert after_writes["blocks.delete"] == 0, after_writes
             before = statistics.median(s["seconds"] for s in samples["before"])
             after = statistics.median(s["seconds"] for s in samples["after"])
             result = {

@@ -1829,7 +1829,12 @@ fn borrowed_listing_diff_reuses_sparse_blocks_with_raw_names() {
         fs::remove_file(root.join(format!("file_{n:03}.nc"))).unwrap();
     }
     update(&fixture.idx, Some(root), false).unwrap();
-    for name in [b"file_\xff.nc".as_slice(), b"file_\xfe.nc".as_slice()] {
+    let names = if cfg!(target_os = "macos") {
+        ["file_数据.nc".as_bytes(), "file_水文.nc".as_bytes()]
+    } else {
+        [b"file_\xff.nc".as_slice(), b"file_\xfe.nc".as_slice()]
+    };
+    for name in names {
         fs::write(root.join(std::ffi::OsString::from_vec(name.to_vec())), b"").unwrap();
     }
     update(&fixture.idx, Some(root), false).unwrap();

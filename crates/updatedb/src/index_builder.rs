@@ -19,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+mod block_diff;
 mod directory_grams;
 mod incremental;
 mod mover;
@@ -772,26 +773,53 @@ impl PostingBatch {
         let mut delete = connection.prepare_cached("DELETE FROM postings WHERE gram=?")?;
         for gram in keys {
             let data: Option<Vec<u8>> = select.query_row([gram], |r| r.get(0)).optional()?;
-            let mut ids = data
+            let ids = data
                 .map(|data| unpack(&data))
                 .transpose()?
                 .unwrap_or_default();
-            if let Some(mut removed) = self.removed.remove(&gram) {
-                removed.sort_unstable();
-                ids.retain(|id| removed.binary_search(id).is_err());
+            let mut removed = self.removed.remove(&gram).unwrap_or_default();
+            let mut added = self.lists.remove(&gram).unwrap_or_default();
+            removed.sort_unstable();
+            removed.dedup();
+            added.sort_unstable();
+            added.dedup();
+            let merged = merge_posting(&ids, &removed, &added);
+            if merged == ids {
+                continue;
             }
-            ids.extend(self.lists.remove(&gram).unwrap_or_default());
-            ids.sort_unstable();
-            ids.dedup();
-            if ids.is_empty() {
+            if merged.is_empty() {
                 delete.execute([gram])?;
             } else {
-                insert.execute(params![gram, pack(&ids), ids.len() as i64])?;
+                insert.execute(params![gram, pack(&merged), merged.len() as i64])?;
             }
         }
         self.count = 0;
         Ok(())
     }
+}
+
+// The persisted IDs are already sorted and unique. Sort only the deltas;
+// additions take precedence over removals (SQLite can reuse a block ID).
+fn merge_posting(old: &[u64], removed: &[u64], added: &[u64]) -> Vec<u64> {
+    let mut merged = Vec::with_capacity(old.len() + added.len());
+    let (mut r, mut a) = (0, 0);
+    for &id in old {
+        while added.get(a).is_some_and(|&value| value < id) {
+            merged.push(added[a]);
+            a += 1;
+        }
+        while removed.get(r).is_some_and(|&value| value < id) {
+            r += 1;
+        }
+        if added.get(a) == Some(&id) {
+            merged.push(id);
+            a += 1;
+        } else if removed.get(r) != Some(&id) {
+            merged.push(id);
+        }
+    }
+    merged.extend_from_slice(&added[a..]);
+    merged
 }
 
 fn clear_postings(
@@ -1139,33 +1167,47 @@ pub fn update_with_exclusions(
             if existing {
                 visited.insert(id);
             }
-            if previous.is_some() {
-                clear_postings(&transaction, id, &mut gram_codec, &mut batch)?;
-                transaction.execute("DELETE FROM blocks WHERE directory=?", [id])?;
-                transaction.execute("DELETE FROM children WHERE directory=?", [id])?;
-            }
+            // Reconcile existing child markers by name rather than deleting
+            // every child row when a single filename changes.
+            let mut old_children = previous
+                .map(|old| {
+                    old.children
+                        .iter()
+                        .map(|name| name.as_os_str())
+                        .collect::<HashSet<_>>()
+                })
+                .unwrap_or_default();
             // Hash accumulation avoids a tree lookup for every filename gram.
             // Sort only the final unique keys before writing SQLite pages.
             let mut prefix = path_bytes(&directory).to_vec();
             if !prefix.ends_with(b"/") {
                 prefix.push(b'/');
             }
-            let common_grams = grams(&prefix);
-            let mut postings = batch.directory(&common_grams);
+            let common_grams = if previous.is_none() {
+                grams(&prefix)
+            } else {
+                Vec::new()
+            };
+            let mut postings = if previous.is_none() {
+                Some(batch.directory(&common_grams))
+            } else {
+                None
+            };
+            let mut updated_names = HashSet::new();
             let mut block_ids = Vec::new();
             data.clear();
             let mut names = 0;
-            let indexed_children = children.clone();
             let filter = listing_filter(&directory, &idx.database, &rules);
             let child_total = children.len().max(1) as f64;
-            for (index, (name, is_dir)) in children.into_iter().enumerate() {
+            for (index, (name, is_dir)) in children.iter().enumerate() {
+                let is_dir = *is_dir;
                 // Keep basenames like updatedb: full paths are only necessary
                 // for traversal or explicit path exclusions, not every file.
                 // Symlinks are indexed as records, never followed.
-                if is_dir && rules.directories.contains(&name) {
+                if is_dir && rules.directories.contains(name) {
                     continue;
                 }
-                if entry_excluded(&directory, &name, is_dir, &filter) {
+                if entry_excluded(&directory, name, is_dir, &filter) {
                     continue;
                 }
                 if index.is_multiple_of(256) {
@@ -1181,14 +1223,41 @@ pub fn update_with_exclusions(
                     )?;
                 }
                 if is_dir && existing {
-                    let child = directory.join(&name);
-                    pending.push(child);
+                    pending.push(directory.join(name));
                 }
+                let insert_child = is_dir && !old_children.remove(name.as_os_str());
                 let name = name.as_encoded_bytes();
-                data.extend_from_slice(name);
-                data.push(0);
-                names += 1;
-                if names == BLOCK_SIZE {
+                if let Some(postings) = postings.as_mut() {
+                    data.extend_from_slice(name);
+                    data.push(0);
+                    names += 1;
+                    if names == BLOCK_SIZE {
+                        write_block(
+                            &transaction,
+                            id,
+                            &data,
+                            names,
+                            &prefix,
+                            postings,
+                            &mut encoder,
+                        )?;
+                        data.clear();
+                        names = 0;
+                        if existing {
+                            block_ids.push(transaction.last_insert_rowid() as u64);
+                        }
+                    }
+                } else {
+                    updated_names.insert(name.to_vec());
+                }
+                if insert_child {
+                    transaction
+                        .prepare_cached("INSERT INTO children(directory,name) VALUES (?,?)")?
+                        .execute(params![id, name])?;
+                }
+            }
+            if let Some(mut postings) = postings {
+                if names > 0 {
                     write_block(
                         &transaction,
                         id,
@@ -1198,38 +1267,32 @@ pub fn update_with_exclusions(
                         &mut postings,
                         &mut encoder,
                     )?;
-                    data.clear();
-                    names = 0;
                     if existing {
                         block_ids.push(transaction.last_insert_rowid() as u64);
                     }
                 }
-                if is_dir {
-                    transaction
-                        .prepare_cached("INSERT INTO children(directory,name) VALUES (?,?)")?
-                        .execute(params![id, name])?;
+                if !block_ids.is_empty() {
+                    for &gram in &common_grams {
+                        postings.common_blocks(gram, &block_ids);
+                    }
                 }
-            }
-            if names > 0 {
-                write_block(
+                postings.finish(&transaction, id, &mut gram_codec)?;
+            } else {
+                for name in old_children {
+                    transaction
+                        .prepare_cached("DELETE FROM children WHERE directory=? AND name=?")?
+                        .execute(params![id, name.as_encoded_bytes()])?;
+                }
+                block_diff::patch_directory(
                     &transaction,
                     id,
-                    &data,
-                    names,
                     &prefix,
-                    &mut postings,
+                    block_diff::NameChanges::Listing(updated_names),
+                    &mut batch,
+                    &mut gram_codec,
                     &mut encoder,
                 )?;
-                if existing {
-                    block_ids.push(transaction.last_insert_rowid() as u64);
-                }
             }
-            if !block_ids.is_empty() {
-                for &gram in &common_grams {
-                    postings.common_blocks(gram, &block_ids);
-                }
-            }
-            postings.finish(&transaction, id, &mut gram_codec)?;
             let metadata_start = profiling.then(Instant::now);
             let after = stamp(&directory_metadata(&directory, &idx.root)?);
             if let Some(start) = metadata_start {
@@ -1237,7 +1300,7 @@ pub fn update_with_exclusions(
             }
             if !stamp_matches(&before, &after) {
                 let unchanged =
-                    listing_without_artifacts(&directory, &idx.database, &indexed_children);
+                    listing_without_artifacts(&directory, &idx.database, &children);
                 let reread = read_children(&directory)
                     .map(|entries| {
                         listing_without_artifacts(&directory, &idx.database, &entries) == unchanged

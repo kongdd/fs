@@ -465,7 +465,8 @@ pub fn block_names(data: &[u8], size: i64, n: i64) -> Result<Vec<Vec<u8>>> {
         .collect())
 }
 
-fn decode_block(
+/// Decode and validate a filename block into a reusable buffer.
+pub fn decode_block(
     decompressor: &mut zstd::bulk::Decompressor<'_>,
     decoded: &mut Vec<u8>,
     data: &[u8],

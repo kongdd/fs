@@ -1872,3 +1872,96 @@ fn streaming_posting_validation_matches_unpack() {
     assert!(visit_packed_ids(&invalid, |_| {}).is_err());
     assert!(visit_packed_ids(&[1, 0], |_| {}).is_err());
 }
+
+#[test]
+fn large_directory_cache_is_lossless_and_invalidated_by_old_writers() {
+    let fixture = Fixture::new();
+    let root = &fixture.idx.root;
+    for n in 0..8192 {
+        fs::write(root.join(format!("soil_station_{n:08}_2024.nc")), b"").unwrap();
+    }
+    update(&fixture.idx, None, false).unwrap();
+    let connection = Connection::open(&fixture.idx.database).unwrap();
+    let schema_count = |name: &str| -> i64 {
+        connection
+            .query_row("SELECT count(*) FROM sqlite_schema WHERE name=?", [name], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(schema_count("update_block_cache"), 0, "Init remains unchanged");
+    update(&fixture.idx, Some(root), false).unwrap();
+
+    let groups = || -> i64 {
+        connection
+            .query_row("SELECT count(*) FROM update_block_cache", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    let initial_groups = groups();
+    assert!(initial_groups > 0, "repetitive filenames should fit the cache budget");
+    let mut names = HashSet::new();
+    let usage = block_cache::visit(&connection, 1, |_, data, _| {
+        for name in data[..data.len() - 1].split(|&b| b == 0) {
+            names.insert(name.to_vec());
+        }
+    })
+    .unwrap();
+    assert!(usage.hits > 0);
+    assert!(usage.block_decodes < 256);
+    assert_eq!(names.len(), 8192);
+    assert!(names.contains(b"soil_station_00000001_2024.nc".as_slice()));
+
+    fs::rename(
+        root.join("soil_station_00000000_2024.nc"),
+        root.join("new_unique_name.nc"),
+    )
+    .unwrap();
+    update(&fixture.idx, Some(root), false).unwrap();
+    assert!(fixture.query(&["soil_station_00000000"], true, false, false).is_empty());
+    assert_eq!(fixture.query(&["new_unique_name"], true, false, false).len(), 1);
+    assert_eq!(fixture.query(&["soil_station_"], true, false, false).len(), 8191);
+
+    // Simulate a legacy writer modifying a canonical block. The trigger
+    // invalidates only that group, even without any new-code participation.
+    let group: i64 = connection
+        .query_row("SELECT bucket FROM update_block_cache LIMIT 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE blocks SET data=data WHERE id=(SELECT min(id) FROM blocks
+             WHERE directory=1 AND id/64=?)",
+            [group],
+        )
+        .unwrap();
+    let stale: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM update_block_cache WHERE directory=1 AND bucket=?",
+            [group],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale, 0);
+    let usage = block_cache::visit(&connection, 1, |_, _, _| {}).unwrap();
+    assert!(usage.misses >= 1);
+    assert!(usage.block_decodes >= 1);
+
+    // A broken auxiliary snapshot is repaired from canonical blocks.
+    connection
+        .execute("UPDATE update_block_cache SET data=x'00' WHERE directory=1", [])
+        .unwrap();
+    let usage = block_cache::visit(&connection, 1, |_, _, _| {}).unwrap();
+    assert_eq!(usage.hits, 0);
+    assert_eq!(usage.block_decodes, 256);
+    assert_eq!(fixture.query(&["new_unique_name"], true, false, false).len(), 1);
+
+    // Missing invalidation guards invalidate every cache before reuse.
+    connection.execute_batch("DROP TRIGGER fs_bc_update;").unwrap();
+    let usage = block_cache::visit(&connection, 1, |_, _, _| {}).unwrap();
+    assert_eq!(usage.hits, 0);
+    assert_eq!(usage.block_decodes, 256);
+    assert_eq!(schema_count("fs_bc_update"), 1);
+}

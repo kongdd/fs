@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import sqlite3
 import statistics
@@ -27,6 +28,16 @@ def run(command):
             f"{command}: {result.stderr.decode(errors='replace')}"
         )
     return elapsed, result.stdout, result.stderr.decode(errors="replace")
+
+
+def phase_seconds(diagnostics):
+    match = re.search(
+        r"scan ([\d.]+)s · index ([\d.]+)s · finalize ([\d.]+)s",
+        diagnostics,
+    )
+    if match is None:
+        raise RuntimeError("Missing phase timings: " + diagnostics)
+    return dict(zip(("scan", "index", "finalize"), map(float, match.groups())))
 
 
 def inventory(command, expected):
@@ -183,7 +194,8 @@ def main():
                             counters[label] = get_audit(trial_db)
                         else:
                             samples[label].append({"seconds": elapsed,
-                                                   "diagnostics": diagnostics})
+                                                   "diagnostics": diagnostics,
+                                                   "phases": phase_seconds(diagnostics)})
                         shutil.rmtree(storage)
                 finally:
                     for old, new in reversed(edits):
@@ -206,6 +218,11 @@ def main():
                 "after_seconds": after,
                 "speedup": before / after,
                 "reduction_percent": (1 - after / before) * 100,
+                "phase_medians": {
+                    label: {phase: statistics.median(s["phases"][phase] for s in values)
+                            for phase in ("scan", "index", "finalize")}
+                    for label, values in samples.items()
+                },
                 "samples": samples,
                 "row_writes": counters,
             }
@@ -215,6 +232,7 @@ def main():
                   f"{before / after:.2f}x; "
                   f"{(1 - after / before) * 100:.1f}% less time",
                   flush=True)
+            print(json.dumps(result["phase_medians"], sort_keys=True), flush=True)
             print(json.dumps(counters, sort_keys=True), flush=True)
     print("Report:", output)
 

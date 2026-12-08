@@ -2,20 +2,20 @@
 use super::{BlockEncoder, DirectoryGrams, PostingBatch, PostingWriter};
 use anyhow::{Result, bail};
 use fs_core::index_store::{
-    BLOCK_SIZE, MAX_BLOCK_BYTES, decode_block, grams, trigram_keys, unpack,
+    BLOCK_SIZE, MAX_BLOCK_BYTES, decode_block, grams, trigram_keys, visit_packed_ids,
 };
-use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashSet;
+use rusqlite::{Connection, params};
+use std::{borrow::Cow, collections::HashSet};
 
-pub(super) enum NameChanges {
-    Listing(HashSet<Vec<u8>>),
+pub(super) enum NameChanges<'a> {
+    Listing(HashSet<&'a [u8]>),
     Move {
         remove: Option<Vec<u8>>,
         add: Option<Vec<u8>>,
     },
 }
 
-impl NameChanges {
+impl<'a> NameChanges<'a> {
     fn keep(&mut self, name: &[u8]) -> bool {
         match self {
             Self::Listing(names) => names.remove(name),
@@ -31,10 +31,10 @@ impl NameChanges {
         }
     }
 
-    fn additions(self) -> Vec<Vec<u8>> {
+    fn additions(self) -> Vec<Cow<'a, [u8]>> {
         let mut names: Vec<_> = match self {
-            Self::Listing(names) => names.into_iter().collect(),
-            Self::Move { add, .. } => add.into_iter().collect(),
+            Self::Listing(names) => names.into_iter().map(Cow::Borrowed).collect(),
+            Self::Move { add, .. } => add.into_iter().map(Cow::Owned).collect(),
         };
         names.sort_unstable();
         names
@@ -43,8 +43,10 @@ impl NameChanges {
 
 struct PendingBlock {
     id: i64,
-    old: Vec<Vec<u8>>,
-    next: Vec<Vec<u8>>,
+    // Store a single decoded buffer, not two separately allocated Vecs for
+    // every filename. Both the old and replacement names borrow from it.
+    data: Vec<u8>,
+    keep: [bool; BLOCK_SIZE],
 }
 
 /// Preserve full unchanged blocks; fill changed blocks before spare blocks.
@@ -53,7 +55,7 @@ pub(super) fn patch_directory(
     connection: &Connection,
     directory: i64,
     prefix: &[u8],
-    mut changes: NameChanges,
+    mut changes: NameChanges<'_>,
     writer: &mut PostingWriter,
     codec: &mut DirectoryGrams,
     encoder: &mut BlockEncoder,
@@ -91,17 +93,11 @@ pub(super) fn patch_directory(
                 untouched.insert(id as u64);
                 continue;
             }
-            let old: Vec<_> = decoded[..size - 1]
-                .split(|&b| b == 0)
-                .map(<[u8]>::to_vec)
-                .collect();
-            let next = old
-                .iter()
-                .zip(keep)
-                .filter(|(_, keep)| *keep)
-                .map(|(name, _)| name.clone())
-                .collect();
-            let block = PendingBlock { id, old, next };
+            let block = PendingBlock {
+                id,
+                data: decoded.clone(),
+                keep,
+            };
             if unchanged {
                 spare.push(block);
             } else {
@@ -110,7 +106,8 @@ pub(super) fn patch_directory(
         }
     }
 
-    let mut additions = changes.additions().into_iter().peekable();
+    let additions = changes.additions();
+    let mut additions = additions.iter().map(|name| name.as_ref()).peekable();
     let mut delta = Delta {
         connection,
         directory,
@@ -124,15 +121,37 @@ pub(super) fn patch_directory(
         data: Vec::new(),
     };
     let mut changed = false;
-    for mut block in dirty.into_iter().chain(spare) {
-        let capacity = BLOCK_SIZE - block.next.len();
-        block.next.extend(additions.by_ref().take(capacity));
-        if block.next == block.old {
+    let mut old = Vec::with_capacity(BLOCK_SIZE);
+    let mut next = Vec::with_capacity(BLOCK_SIZE);
+    for block in &dirty {
+        old.clear();
+        next.clear();
+        old.extend(block.data[..block.data.len() - 1].split(|&b| b == 0));
+        next.extend(
+            old.iter()
+                .copied()
+                .zip(block.keep)
+                .filter_map(|(name, keep)| keep.then_some(name)),
+        );
+        let capacity = BLOCK_SIZE - next.len();
+        next.extend(additions.by_ref().take(capacity));
+        next.sort_unstable();
+        delta.rewrite(Some(block.id), &old, &next)?;
+        changed = true;
+    }
+    for block in &spare {
+        if additions.peek().is_none() {
             untouched.insert(block.id as u64);
             continue;
         }
-        block.next.sort_unstable();
-        delta.rewrite(Some(block.id), &block.old, &block.next)?;
+        old.clear();
+        next.clear();
+        old.extend(block.data[..block.data.len() - 1].split(|&b| b == 0));
+        next.extend(old.iter().copied());
+        let capacity = BLOCK_SIZE - next.len();
+        next.extend(additions.by_ref().take(capacity));
+        next.sort_unstable();
+        delta.rewrite(Some(block.id), &old, &next)?;
         changed = true;
     }
     while additions.peek().is_some() {
@@ -146,7 +165,7 @@ pub(super) fn patch_directory(
     Ok(changed)
 }
 
-fn block_grams(prefix: &[u8], common: &[u32], names: &[Vec<u8>]) -> Vec<u32> {
+fn block_grams(prefix: &[u8], common: &[u32], names: &[&[u8]]) -> Vec<u32> {
     if names.is_empty() {
         return Vec::new();
     }
@@ -187,7 +206,7 @@ struct Delta<'a> {
 }
 
 impl Delta<'_> {
-    fn rewrite(&mut self, id: Option<i64>, old: &[Vec<u8>], names: &[Vec<u8>]) -> Result<()> {
+    fn rewrite(&mut self, id: Option<i64>, old: &[&[u8]], names: &[&[u8]]) -> Result<()> {
         let old_keys = block_grams(self.prefix, &self.common, old);
         let new_keys = block_grams(self.prefix, &self.common, names);
         let block_id = if names.is_empty() {
@@ -267,18 +286,21 @@ impl Delta<'_> {
         {
             return Ok(true);
         }
-        let data: Option<Vec<u8>> = self
+        let mut select = self
             .connection
-            .prepare_cached("SELECT data FROM postings WHERE gram=?")?
-            .query_row([gram], |row| row.get(0))
-            .optional()?;
-        let Some(data) = data else {
+            .prepare_cached("SELECT data FROM postings WHERE gram=?")?;
+        let mut rows = select.query([gram])?;
+        let Some(row) = rows.next()? else {
             return Ok(false);
         };
         let removed = self.batch.removed.get(&gram);
-        Ok(unpack(&data)?
-            .iter()
-            .any(|id| untouched.contains(id) && !removed.is_some_and(|ids| ids.contains(id))))
+        let mut found = false;
+        visit_packed_ids(row.get_ref(0)?.as_blob()?, |id| {
+            if !found && untouched.contains(&id) && !removed.is_some_and(|ids| ids.contains(&id)) {
+                found = true;
+            }
+        })?;
+        Ok(found)
     }
 
     fn finish(self, codec: &mut DirectoryGrams, untouched: &HashSet<u64>) -> Result<()> {

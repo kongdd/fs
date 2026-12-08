@@ -1814,3 +1814,56 @@ fn scoped_rename_preserves_unchanged_blocks_and_exact_postings() {
     check_postings();
     assert_eq!(blocks().len(), 3);
 }
+
+#[test]
+fn borrowed_listing_diff_reuses_sparse_blocks_with_raw_names() {
+    let fixture = Fixture::new();
+    let root = &fixture.idx.root;
+    for n in (0..96).rev() {
+        fs::write(root.join(format!("file_{n:03}.nc")), b"").unwrap();
+    }
+    update(&fixture.idx, None, false).unwrap();
+
+    // Leave spare space in three distinct blocks, then fill only two holes.
+    for n in [0, 32, 64] {
+        fs::remove_file(root.join(format!("file_{n:03}.nc"))).unwrap();
+    }
+    update(&fixture.idx, Some(root), false).unwrap();
+    for name in [b"file_\xff.nc".as_slice(), b"file_\xfe.nc".as_slice()] {
+        fs::write(root.join(std::ffi::OsString::from_vec(name.to_vec())), b"").unwrap();
+    }
+    update(&fixture.idx, Some(root), false).unwrap();
+
+    let connection = Connection::open(&fixture.idx.database).unwrap();
+    let (blocks, names): (i64, i64) = connection
+        .query_row(
+            "SELECT count(*), sum(n) FROM blocks WHERE directory=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((blocks, names), (3, 95));
+    let mut expected: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| path_bytes(&entry.unwrap().path()).into_owned())
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(fixture.query(&["file_"], true, false, false), expected);
+    update(&fixture.idx, Some(root), false).unwrap();
+    assert_eq!(fixture.query(&["file_"], true, false, false), expected);
+}
+
+#[test]
+fn streaming_posting_validation_matches_unpack() {
+    use fs_core::index_store::visit_packed_ids;
+
+    let ids = [0, 1, 127, 128, 8192, u64::MAX];
+    let encoded = pack(&ids);
+    let mut actual = Vec::new();
+    visit_packed_ids(&encoded, |id| actual.push(id)).unwrap();
+    assert_eq!(actual, ids);
+    let mut invalid = pack(&[1, 2, 3]);
+    invalid.push(0x80);
+    assert!(visit_packed_ids(&invalid, |_| {}).is_err());
+    assert!(visit_packed_ids(&[1, 0], |_| {}).is_err());
+}

@@ -146,8 +146,10 @@ pub fn pack(ids: &[u64]) -> Vec<u8> {
     data
 }
 
-pub fn unpack(data: &[u8]) -> Result<Vec<u64>> {
-    let mut ids = Vec::new();
+/// Visit a packed posting without allocating an ID vector. Validate the
+/// entire stream even if the visitor has already found a match.
+pub fn visit_packed_ids(data: &[u8], mut visit: impl FnMut(u64)) -> Result<()> {
+    let mut seen = false;
     let (mut previous, mut delta, mut shift) = (0_u64, 0_u64, 0_u32);
     for &byte in data {
         if shift > 63 || (shift == 63 && byte > 1) {
@@ -155,11 +157,12 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u64>> {
         }
         delta |= u64::from(byte & 127) << shift;
         if byte & 128 == 0 {
-            previous = previous.checked_add(delta).context("posting ID overflow")?;
-            if ids.last().is_some_and(|&last| previous <= last) {
+            if seen && delta == 0 {
                 bail!("corrupt posting list: IDs are not increasing");
             }
-            ids.push(previous);
+            previous = previous.checked_add(delta).context("posting ID overflow")?;
+            visit(previous);
+            seen = true;
             delta = 0;
             shift = 0;
         } else {
@@ -169,6 +172,12 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u64>> {
     if shift != 0 {
         bail!("corrupt posting list: truncated varint");
     }
+    Ok(())
+}
+
+pub fn unpack(data: &[u8]) -> Result<Vec<u64>> {
+    let mut ids = Vec::new();
+    visit_packed_ids(data, |id| ids.push(id))?;
     Ok(ids)
 }
 

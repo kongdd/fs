@@ -213,13 +213,18 @@ fn artifact_names_in(directory: &Path, database: &Path) -> HashSet<std::ffi::OsS
         .collect()
 }
 
-fn read_children(directory: &Path) -> std::io::Result<Vec<(std::ffi::OsString, bool)>> {
+fn read_children(
+    directory: &Path,
+    sort_names: bool,
+) -> std::io::Result<Vec<(std::ffi::OsString, bool)>> {
     let mut children = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         children.push((entry.file_name(), entry.file_type()?.is_dir()));
     }
-    children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if sort_names {
+        children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
     Ok(children)
 }
 
@@ -1122,7 +1127,9 @@ pub fn update_with_exclusions(
                     progress_started,
                     &directory,
                 )?;
-                match read_children(&directory) {
+                // Existing blocks are matched by filename, not listing order.
+                // New directories still use sorted names for compression.
+                match read_children(&directory, previous.is_none()) {
                     Ok(children) => children,
                     Err(error) => {
                         let vanished = matches!(
@@ -1194,7 +1201,11 @@ pub fn update_with_exclusions(
             } else {
                 None
             };
-            let mut updated_names = HashSet::new();
+            let mut updated_names = if previous.is_some() {
+                HashSet::with_capacity(children.len())
+            } else {
+                HashSet::new()
+            };
             let mut block_ids = Vec::new();
             data.clear();
             let mut names = 0;
@@ -1249,7 +1260,7 @@ pub fn update_with_exclusions(
                         }
                     }
                 } else {
-                    updated_names.insert(name.to_vec());
+                    updated_names.insert(name);
                 }
                 if insert_child {
                     transaction
@@ -1301,7 +1312,7 @@ pub fn update_with_exclusions(
             }
             if !stamp_matches(&before, &after) {
                 let unchanged = listing_without_artifacts(&directory, &idx.database, &children);
-                let reread = read_children(&directory)
+                let reread = read_children(&directory, false)
                     .map(|entries| {
                         listing_without_artifacts(&directory, &idx.database, &entries) == unchanged
                     })

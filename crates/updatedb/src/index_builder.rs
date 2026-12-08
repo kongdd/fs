@@ -19,7 +19,6 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-mod block_cache;
 mod block_diff;
 mod directory_grams;
 mod incremental;

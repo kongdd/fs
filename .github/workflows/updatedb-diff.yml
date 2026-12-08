@@ -23,7 +23,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/fs-baseline" dc83932db1aeb1afb533b4c9b5891ef0cec0fb0e
+          git worktree add --detach "$RUNNER_TEMP/fs-baseline" 013804ac7a70e9012f88f79ca4e2e44e7ba4422f
           cargo build --manifest-path "$RUNNER_TEMP/fs-baseline/Cargo.toml" --target-dir "$RUNNER_TEMP/fs-target-before" --locked --release --bin fs
           cp "$RUNNER_TEMP/fs-target-before/release/fs" "$RUNNER_TEMP/fs-before"
           cargo build --target-dir "$RUNNER_TEMP/fs-target-after" --locked --release --bin fs
@@ -39,21 +39,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p benchmark-results
-          export FS_SCAN_PROFILE=1
           for layout in 100000 1000; do
             python3 scripts/benchmarks/updatedb_diff.py \
               --before "$RUNNER_TEMP/fs-before" --after "$RUNNER_TEMP/fs-after" \
-              --files 100000 --per-directory "$layout" --runs 7 --warm-block-cache \
-              --parent "$RUNNER_TEMP" --output "benchmark-results/warm-$layout.json" \
+              --files 100000 --per-directory "$layout" --runs 7 \
+              --parent "$RUNNER_TEMP" --output "benchmark-results/layout-$layout.json" \
               | tee -a "$GITHUB_STEP_SUMMARY"
           done
-          python3 scripts/benchmarks/updatedb_diff.py \
-            --before "$RUNNER_TEMP/fs-before" --after "$RUNNER_TEMP/fs-after" \
-            --files 100000 --per-directory 100000 --runs 3 \
-            --parent "$RUNNER_TEMP" --output "benchmark-results/cold-100000.json" \
-            | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: updatedb-diff-stage3-benchmark
+          name: updatedb-diff-stage2-benchmark
           path: benchmark-results/

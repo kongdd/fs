@@ -89,7 +89,6 @@ def main():
     parser.add_argument("--parent", default=str(Path.home() / ".cache"))
     parser.add_argument("--output", default="updatedb-diff-benchmark.json")
     parser.add_argument("--scope", choices=["full", "folder"], default="full")
-    parser.add_argument("--warm-block-cache", action="store_true")
     args = parser.parse_args()
     if min(args.files, args.per_directory, args.runs, args.jobs) < 1:
         parser.error("files, per-directory, runs and jobs must be positive")
@@ -106,7 +105,6 @@ def main():
         "runs": args.runs,
         "jobs": args.jobs,
         "scope": args.scope,
-        "warm_block_cache": args.warm_block_cache,
         "note": "Warm filesystem cache; alternating binaries; fresh baseline DB "
                 "copy for each trial. Row-write triggers measured separately.",
         "binaries": {k: {"sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
@@ -153,36 +151,6 @@ def main():
         run(command + ["updatedb", "--engine", "rust", "--no-progress",
                        "-j", str(args.jobs)])
         inventory(command, expected)
-        seeds = {"before": db, "after": db}
-        if args.warm_block_cache:
-            candidate = base / "candidate_seed"
-            candidate.mkdir()
-            candidate_db = candidate / "bench.db"
-            shutil.copyfile(db, candidate_db)
-            candidate_config = candidate / "config.toml"
-            write_config(candidate_config, root, candidate_db)
-            candidate_command = [str(binaries["after"]), "-c", str(candidate_config)]
-            elapsed, _, diagnostics = run(candidate_command + [
-                "updatedb", "--engine", "rust", "--no-progress",
-                "--folder", str(original.parent), "-j", str(args.jobs)])
-            inventory(candidate_command, expected)
-            seeds["after"] = candidate_db
-            with sqlite3.connect(candidate_db) as conn:
-                has_cache = conn.execute(
-                    "SELECT count(*) FROM sqlite_schema WHERE name='update_block_cache'"
-                ).fetchone()[0]
-                cache_groups, cache_bytes = conn.execute(
-                    "SELECT count(*), coalesce(sum(length(data)),0) FROM update_block_cache"
-                ).fetchone() if has_cache else (0, 0)
-            report["cache_seed"] = {"seconds": elapsed, "diagnostics": diagnostics,
-                                    "groups": cache_groups, "payload_bytes": cache_bytes}
-            if min(args.files, args.per_directory) >= 4096:
-                assert cache_groups > 0, "large-directory cache did not populate"
-        report["seed_database_bytes"] = {label: path.stat().st_size
-                                         for label, path in seeds.items()}
-        print("seed:", json.dumps({key: report[key] for key in
-                                  ("seed_database_bytes", "cache_seed") if key in report}),
-              flush=True)
         # The existing DB uses whole-second directory stamps.
         time.sleep(1.1)
         for case, edits in cases.items():
@@ -210,7 +178,7 @@ def main():
                         storage = base / f"trial_{label}"
                         storage.mkdir()
                         trial_db = storage / "bench.db"
-                        shutil.copyfile(seeds[label], trial_db)
+                        shutil.copyfile(db, trial_db)
                         trial_config = storage / "config.toml"
                         write_config(trial_config, root, trial_db)
                         command = [str(binaries[label]), "-c", str(trial_config)]

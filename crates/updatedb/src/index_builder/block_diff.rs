@@ -1,5 +1,5 @@
 //! Stable filename blocks and exact block-level posting deltas.
-use super::{BlockEncoder, DirectoryGrams, PostingBatch, PostingWriter, block_cache};
+use super::{BlockEncoder, DirectoryGrams, PostingBatch, PostingWriter};
 use anyhow::{Result, bail};
 use fs_core::index_store::{
     BLOCK_SIZE, MAX_BLOCK_BYTES, decode_block, grams, trigram_keys, visit_packed_ids,
@@ -66,57 +66,42 @@ pub(super) fn patch_directory(
     let mut untouched = HashSet::new();
     let mut dirty = Vec::new();
     let mut spare = Vec::new();
-    // The optional cache is only used for large existing directory listings.
-    // Small directories, Init, and explicit file moves retain their old path.
-    let use_cache =
-        matches!(&changes, NameChanges::Listing(names) if names.len() >= block_cache::MIN_NAMES);
-    let mut usage = None;
+    let mut decoder = zstd::bulk::Decompressor::new()?;
+    let mut decoded = Vec::new();
     {
-        let mut inspect = |id: i64, decoded: &[u8], n: usize| {
+        let mut select = connection
+            .prepare_cached("SELECT id,data,size,n FROM blocks WHERE directory=? ORDER BY id")?;
+        let mut rows = select.query([directory])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let size = usize::try_from(row.get::<_, i64>(2)?)?;
+            let n = usize::try_from(row.get::<_, i64>(3)?)?;
+            decode_block(
+                &mut decoder,
+                &mut decoded,
+                row.get_ref(1)?.as_blob()?,
+                size,
+                n,
+                directory,
+            )?;
             let mut keep = [false; BLOCK_SIZE];
-            for (keep, name) in keep
-                .iter_mut()
-                .zip(decoded[..decoded.len() - 1].split(|&b| b == 0))
-            {
+            for (keep, name) in keep.iter_mut().zip(decoded[..size - 1].split(|&b| b == 0)) {
                 *keep = changes.keep(name);
             }
             let unchanged = keep[..n].iter().all(|&value| value);
             if unchanged && n == BLOCK_SIZE {
                 untouched.insert(id as u64);
-                return;
+                continue;
             }
             let block = PendingBlock {
                 id,
-                data: decoded.to_vec(),
+                data: decoded.clone(),
                 keep,
             };
             if unchanged {
                 spare.push(block);
             } else {
                 dirty.push(block);
-            }
-        };
-        if use_cache {
-            usage = Some(block_cache::visit(connection, directory, inspect)?);
-        } else {
-            let mut decoder = zstd::bulk::Decompressor::new()?;
-            let mut decoded = Vec::new();
-            let mut select = connection
-                .prepare_cached("SELECT id,data,size,n FROM blocks WHERE directory=? ORDER BY id")?;
-            let mut rows = select.query([directory])?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let size = usize::try_from(row.get::<_, i64>(2)?)?;
-                let n = usize::try_from(row.get::<_, i64>(3)?)?;
-                decode_block(
-                    &mut decoder,
-                    &mut decoded,
-                    row.get_ref(1)?.as_blob()?,
-                    size,
-                    n,
-                    directory,
-                )?;
-                inspect(id, &decoded, n);
             }
         }
     }
@@ -136,7 +121,6 @@ pub(super) fn patch_directory(
         data: Vec::new(),
     };
     let mut changed = false;
-    let mut changed_groups = HashSet::new();
     let mut old = Vec::with_capacity(BLOCK_SIZE);
     let mut next = Vec::with_capacity(BLOCK_SIZE);
     for block in &dirty {
@@ -152,10 +136,7 @@ pub(super) fn patch_directory(
         let capacity = BLOCK_SIZE - next.len();
         next.extend(additions.by_ref().take(capacity));
         next.sort_unstable();
-        let id = delta.rewrite(Some(block.id), &old, &next)?;
-        if use_cache {
-            changed_groups.insert(block_cache::bucket(id));
-        }
+        delta.rewrite(Some(block.id), &old, &next)?;
         changed = true;
     }
     for block in &spare {
@@ -170,34 +151,16 @@ pub(super) fn patch_directory(
         let capacity = BLOCK_SIZE - next.len();
         next.extend(additions.by_ref().take(capacity));
         next.sort_unstable();
-        let id = delta.rewrite(Some(block.id), &old, &next)?;
-        if use_cache {
-            changed_groups.insert(block_cache::bucket(id));
-        }
+        delta.rewrite(Some(block.id), &old, &next)?;
         changed = true;
     }
     while additions.peek().is_some() {
         let names: Vec<_> = additions.by_ref().take(BLOCK_SIZE).collect();
-        let id = delta.rewrite(None, &[], &names)?;
-        if use_cache {
-            changed_groups.insert(block_cache::bucket(id));
-        }
+        delta.rewrite(None, &[], &names)?;
         changed = true;
     }
     if changed {
         delta.finish(codec, &untouched)?;
-    }
-    if let Some(mut usage) = usage {
-        block_cache::refresh(connection, directory, &changed_groups, &mut usage)?;
-        if std::env::var_os("FS_SCAN_PROFILE").is_some() {
-            crate::ui::log(
-                crate::ui::Tone::Info,
-                format_args!(
-                    "block-cache: hits {} misses {} block_decodes {} rebuilt_blocks {}",
-                    usage.hits, usage.misses, usage.block_decodes, usage.rebuilt_blocks,
-                ),
-            );
-        }
     }
     Ok(changed)
 }
@@ -243,7 +206,7 @@ struct Delta<'a> {
 }
 
 impl Delta<'_> {
-    fn rewrite(&mut self, id: Option<i64>, old: &[&[u8]], names: &[&[u8]]) -> Result<i64> {
+    fn rewrite(&mut self, id: Option<i64>, old: &[&[u8]], names: &[&[u8]]) -> Result<()> {
         let old_keys = block_grams(self.prefix, &self.common, old);
         let new_keys = block_grams(self.prefix, &self.common, names);
         let block_id = if names.is_empty() {
@@ -306,7 +269,7 @@ impl Delta<'_> {
         if self.batch.count >= 262_144 {
             self.batch.flush(self.connection)?;
         }
-        Ok(block_id as i64)
+        Ok(())
     }
 
     // Include buffered additions and removals for ID reuse and for multiple

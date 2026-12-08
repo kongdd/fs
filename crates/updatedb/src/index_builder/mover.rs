@@ -3,11 +3,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::{fs, path::Path, time::Duration};
 
-use fs_core::{
-    config::IndexConfig,
-    index_store::validate,
-    platform::path_bytes,
-};
+use fs_core::{config::IndexConfig, index_store::validate, platform::path_bytes};
 
 use super::{
     BlockEncoder, PostingBatch, PostingWriter,

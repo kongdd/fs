@@ -1091,7 +1091,8 @@ pub fn update_with_exclusions(
             visited.insert(previous.id);
         }
         // An explicit folder refresh must see renames even when its stamp is unchanged.
-        if !force && !(scope.is_some() && directory == scan_root)
+        if !force
+            && !(scope.is_some() && directory == scan_root)
             && previous.is_some_and(|previous| {
                 !refilter.contains(&previous.id) && stamp_matches(&previous.stamp, &before)
             })
@@ -1299,8 +1300,7 @@ pub fn update_with_exclusions(
                 post_metadata_elapsed += start.elapsed();
             }
             if !stamp_matches(&before, &after) {
-                let unchanged =
-                    listing_without_artifacts(&directory, &idx.database, &children);
+                let unchanged = listing_without_artifacts(&directory, &idx.database, &children);
                 let reread = read_children(&directory)
                     .map(|entries| {
                         listing_without_artifacts(&directory, &idx.database, &entries) == unchanged

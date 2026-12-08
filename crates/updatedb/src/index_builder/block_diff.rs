@@ -1,7 +1,9 @@
 //! Stable filename blocks and exact block-level posting deltas.
 use super::{BlockEncoder, DirectoryGrams, PostingBatch, PostingWriter};
 use anyhow::{Result, bail};
-use fs_core::index_store::{BLOCK_SIZE, MAX_BLOCK_BYTES, decode_block, grams, trigram_keys, unpack};
+use fs_core::index_store::{
+    BLOCK_SIZE, MAX_BLOCK_BYTES, decode_block, grams, trigram_keys, unpack,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 

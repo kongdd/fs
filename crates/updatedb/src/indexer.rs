@@ -135,12 +135,18 @@ pub fn refresh_moved(cfg: &Config, source: &Path, target: Option<&Path>, jobs: u
     let mut errors = Vec::new();
     for path in std::iter::once(source).chain(target) {
         let parent = path.parent().context("moved path has no parent")?;
-        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
         let parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
         if seen.contains(&parent) {
             continue;
         }
-        if let Err(error) = build_indexes(cfg, &[], std::slice::from_ref(&parent), false, true, jobs) {
+        if let Err(error) =
+            build_indexes(cfg, &[], std::slice::from_ref(&parent), false, true, jobs)
+        {
             errors.push(format!("{}: {error:#}", parent.display()));
         }
         seen.push(parent);

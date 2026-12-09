@@ -1673,3 +1673,255 @@ fn parallel_scan_visits_the_same_directories() {
     };
     assert_eq!(collect(1), collect(4));
 }
+#[test]
+fn posting_merge_handles_reused_ids_without_rewriting_identical_lists() {
+    assert_eq!(
+        merge_posting(&[1, 3, 5, 7], &[1, 3, 7], &[0, 3, 4, 8]),
+        vec![0, 3, 4, 5, 8]
+    );
+    let connection = Connection::open_in_memory().unwrap();
+    schema(&connection).unwrap();
+    connection
+        .execute("INSERT INTO postings VALUES (1,?,2)", [pack(&[1, 2])])
+        .unwrap();
+    let mut batch = PostingBatch::default();
+    batch.remove(&connection, vec![1], &[2]).unwrap();
+    batch.lists.insert(1, vec![2]);
+    let before = connection.total_changes();
+    batch.flush(&connection).unwrap();
+    assert_eq!(connection.total_changes(), before);
+}
+
+#[test]
+fn scoped_rename_preserves_unchanged_blocks_and_exact_postings() {
+    use std::collections::BTreeMap;
+
+    let fixture = Fixture::new();
+    let root = &fixture.idx.root;
+    for n in 0..96 {
+        let name = if n == 0 {
+            "file_000_shared_oldonly.nc".into()
+        } else {
+            format!("file_{n:03}_shared.nc")
+        };
+        fs::write(root.join(name), b"").unwrap();
+    }
+    update(&fixture.idx, None, false).unwrap();
+    let connection = Connection::open(&fixture.idx.database).unwrap();
+    let blocks = || {
+        connection
+            .prepare("SELECT id,data,size,n FROM blocks WHERE directory=1 ORDER BY id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    (
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ),
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()
+            .unwrap()
+    };
+    let before = blocks();
+    assert_eq!(before.len(), 3);
+    fs::rename(
+        root.join("file_000_shared_oldonly.nc"),
+        root.join("unique_newonly.nc"),
+    )
+    .unwrap();
+    update(&fixture.idx, Some(root), false).unwrap();
+    let after = blocks();
+    assert_eq!(
+        before.keys().collect::<Vec<_>>(),
+        after.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        before
+            .iter()
+            .filter(|(id, data)| after.get(*id) != Some(*data))
+            .count(),
+        1
+    );
+    assert_eq!(fixture.query(&["shared"], true, false, false).len(), 95);
+    assert!(fixture.query(&["oldonly"], true, false, false).is_empty());
+    assert_eq!(fixture.query(&["newonly"], true, false, false).len(), 1);
+
+    // Verify every posting and reverse gram independently, including the root
+    // marker and grams shared with untouched blocks.
+    let check_postings = || {
+        let mut expected = BTreeMap::<u32, Vec<u64>>::new();
+        let mut reverse = HashSet::new();
+        let root_id: i64 = connection
+            .query_row("SELECT id FROM blocks WHERE directory=0", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        for gram in grams(&path_bytes(root)) {
+            expected.entry(gram).or_default().push(root_id as u64);
+        }
+        for (id, (data, size, n)) in blocks() {
+            let mut keys = HashSet::new();
+            for name in fs_core::index_store::block_names(&data, size, n).unwrap() {
+                let mut full = path_bytes(root).into_owned();
+                full.push(b'/');
+                full.extend(name);
+                keys.extend(grams(&full));
+            }
+            reverse.extend(keys.iter().copied().map(u64::from));
+            for gram in keys {
+                expected.entry(gram).or_default().push(id as u64);
+            }
+        }
+        let actual = connection
+            .prepare("SELECT gram,data,n FROM postings ORDER BY gram")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap()
+            .map(|row| {
+                let (gram, data, n) = row.unwrap();
+                let ids = unpack(&data).unwrap();
+                assert_eq!(ids.len() as i64, n);
+                (gram, ids)
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(actual, expected);
+        let mut codec = DirectoryGrams::new(&connection).unwrap();
+        assert_eq!(
+            codec
+                .read(&connection, 1)
+                .unwrap()
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            reverse
+        );
+    };
+    check_postings();
+    fs::remove_file(root.join("unique_newonly.nc")).unwrap();
+    update(&fixture.idx, Some(root), false).unwrap();
+    check_postings();
+    fs::write(root.join("another_unique.nc"), b"").unwrap();
+    update(&fixture.idx, Some(root), false).unwrap();
+    check_postings();
+    assert_eq!(blocks().len(), 3);
+}
+
+#[test]
+fn dense_postings_preserve_only_grams_in_the_updated_directory() {
+    let fixture = Fixture::new();
+    let root = &fixture.idx.root;
+    let affected = root.join("affected");
+    fs::create_dir(&affected).unwrap();
+    for n in 0..62 {
+        fs::write(affected.join(format!("m_{n:02}.nc")), b"").unwrap();
+    }
+    let deleted = affected.join("a_qzx_vjk.nc");
+    fs::write(&deleted, b"").unwrap();
+    fs::write(affected.join("z_vjk.nc"), b"").unwrap();
+    for n in 0..BLOCK_SIZE {
+        let other = root.join(format!("other_{n:02}"));
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("qzx_vjk.nc"), b"").unwrap();
+    }
+    update(&fixture.idx, None, false).unwrap();
+    let connection = Connection::open(&fixture.idx.database).unwrap();
+    let lost = grams(b"qzx")[0];
+    let kept = grams(b"vjk")[0];
+    for gram in [lost, kept] {
+        let n: i64 = connection
+            .query_row("SELECT n FROM postings WHERE gram=?", [gram], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(n > BLOCK_SIZE as i64);
+    }
+
+    fs::remove_file(deleted).unwrap();
+    update(&fixture.idx, Some(&affected), false).unwrap();
+    let id = connection
+        .query_row(
+            "SELECT id FROM directories WHERE path=?",
+            [b"affected"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut codec = DirectoryGrams::new(&connection).unwrap();
+    let keys = codec.read(&connection, id).unwrap();
+    assert!(!keys.contains(&u64::from(lost)));
+    assert!(keys.contains(&u64::from(kept)));
+    assert_eq!(
+        fixture.query(&["qzx"], true, false, false).len(),
+        BLOCK_SIZE
+    );
+    assert_eq!(
+        fixture.query(&["vjk"], true, false, false).len(),
+        BLOCK_SIZE + 1
+    );
+}
+
+#[test]
+fn borrowed_listing_diff_reuses_sparse_blocks_with_raw_names() {
+    let fixture = Fixture::new();
+    let root = &fixture.idx.root;
+    for n in (0..96).rev() {
+        fs::write(root.join(format!("file_{n:03}.nc")), b"").unwrap();
+    }
+    update(&fixture.idx, None, false).unwrap();
+
+    // Leave spare space in three distinct blocks, then fill only two holes.
+    for n in [0, 32, 64] {
+        fs::remove_file(root.join(format!("file_{n:03}.nc"))).unwrap();
+    }
+    update(&fixture.idx, Some(root), false).unwrap();
+    let names = if cfg!(target_os = "macos") {
+        ["file_数据.nc".as_bytes(), "file_水文.nc".as_bytes()]
+    } else {
+        [b"file_\xff.nc".as_slice(), b"file_\xfe.nc".as_slice()]
+    };
+    for name in names {
+        fs::write(root.join(std::ffi::OsString::from_vec(name.to_vec())), b"").unwrap();
+    }
+    update(&fixture.idx, Some(root), false).unwrap();
+
+    let connection = Connection::open(&fixture.idx.database).unwrap();
+    let (blocks, names): (i64, i64) = connection
+        .query_row(
+            "SELECT count(*), sum(n) FROM blocks WHERE directory=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((blocks, names), (3, 95));
+    let mut expected: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| path_bytes(&entry.unwrap().path()).into_owned())
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(fixture.query(&["file_"], true, false, false), expected);
+    update(&fixture.idx, Some(root), false).unwrap();
+    assert_eq!(fixture.query(&["file_"], true, false, false), expected);
+}
+
+#[test]
+fn streaming_posting_validation_matches_unpack() {
+    use fs_core::index_store::visit_packed_ids;
+
+    let ids = [0, 1, 127, 128, 8192, u64::MAX];
+    let encoded = pack(&ids);
+    let mut actual = Vec::new();
+    visit_packed_ids(&encoded, |id| actual.push(id)).unwrap();
+    assert_eq!(actual, ids);
+    let mut invalid = pack(&[1, 2, 3]);
+    invalid.push(0x80);
+    assert!(visit_packed_ids(&invalid, |_| {}).is_err());
+    assert!(visit_packed_ids(&[1, 0], |_| {}).is_err());
+}

@@ -143,3 +143,42 @@ fn files_outside_the_index_are_left_alone() {
         [bytes(&fixture.idx.root.join("kept.txt"))]
     );
 }
+#[test]
+fn same_directory_move_reuses_other_filename_blocks() {
+    let fixture = Fixture::new();
+    for n in 0..96 {
+        std::fs::write(fixture.idx.root.join(format!("file_{n:03}.nc")), b"").unwrap();
+    }
+    crate::index_builder::update(&fixture.idx, None, false).unwrap();
+    let connection = Connection::open(&fixture.idx.database).unwrap();
+    let blocks = || {
+        connection
+            .prepare("SELECT id,data FROM blocks WHERE directory=1 ORDER BY id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()
+            .unwrap()
+    };
+    let before = blocks();
+    let source = fixture.idx.root.join("file_000.nc");
+    let target = fixture.idx.root.join("new_name.nc");
+    std::fs::rename(&source, &target).unwrap();
+    assert!(move_entry(&fixture.idx, &source, &target).unwrap());
+    let after = blocks();
+    assert_eq!(
+        before.keys().collect::<Vec<_>>(),
+        after.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        before
+            .iter()
+            .filter(|(id, data)| after.get(*id) != Some(*data))
+            .count(),
+        1
+    );
+    assert_eq!(fixture.paths(&["new_name.nc"], true), [bytes(&target)]);
+    assert!(fixture.paths(&["file_000.nc"], true).is_empty());
+}

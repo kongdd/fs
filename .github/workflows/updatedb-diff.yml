@@ -1,0 +1,58 @@
+name: updatedb diff benchmark
+
+on:
+  push:
+    branches: [perf/updatedb-block-diff]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Build baseline and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/fs-baseline" 8eeeb430b011ecdef053e137fa6cfb0c6ae9ea21
+          cargo build --manifest-path "$RUNNER_TEMP/fs-baseline/Cargo.toml" --target-dir "$RUNNER_TEMP/fs-target-before" --locked --release --bin fs
+          cp "$RUNNER_TEMP/fs-target-before/release/fs" "$RUNNER_TEMP/fs-before"
+          cargo build --target-dir "$RUNNER_TEMP/fs-target-after" --locked --release --bin fs
+          cp "$RUNNER_TEMP/fs-target-after/release/fs" "$RUNNER_TEMP/fs-after"
+          sha256sum "$RUNNER_TEMP/fs-before" "$RUNNER_TEMP/fs-after"
+          if cmp -s "$RUNNER_TEMP/fs-before" "$RUNNER_TEMP/fs-after"; then
+            echo "ERROR: baseline and candidate binaries are identical" >&2
+            exit 1
+          fi
+          cargo test --target-dir "$RUNNER_TEMP/fs-target-after" --locked --workspace --all-targets
+      - name: Compare incremental update performance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-results
+          for layout in 100000 1000; do
+            python3 scripts/benchmarks/updatedb_diff.py \
+              --before "$RUNNER_TEMP/fs-before" --after "$RUNNER_TEMP/fs-after" \
+              --files 100000 --per-directory "$layout" --runs 7 \
+              --parent "$RUNNER_TEMP" --output "benchmark-results/layout-$layout.json" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          python3 scripts/benchmarks/updatedb_diff.py \
+            --before "$RUNNER_TEMP/fs-before" --after "$RUNNER_TEMP/fs-after" \
+            --files 128000 --per-directory 64 --runs 3 --distributed \
+            --parent "$RUNNER_TEMP" --output benchmark-results/distributed.json \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: updatedb-diff-stage2-benchmark
+          path: benchmark-results/

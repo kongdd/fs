@@ -23,7 +23,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/fs-baseline" 013804ac7a70e9012f88f79ca4e2e44e7ba4422f
+          git worktree add --detach "$RUNNER_TEMP/fs-baseline" 8eeeb430b011ecdef053e137fa6cfb0c6ae9ea21
           cargo build --manifest-path "$RUNNER_TEMP/fs-baseline/Cargo.toml" --target-dir "$RUNNER_TEMP/fs-target-before" --locked --release --bin fs
           cp "$RUNNER_TEMP/fs-target-before/release/fs" "$RUNNER_TEMP/fs-before"
           cargo build --target-dir "$RUNNER_TEMP/fs-target-after" --locked --release --bin fs
@@ -46,6 +46,11 @@ jobs:
               --parent "$RUNNER_TEMP" --output "benchmark-results/layout-$layout.json" \
               | tee -a "$GITHUB_STEP_SUMMARY"
           done
+          python3 scripts/benchmarks/updatedb_diff.py \
+            --before "$RUNNER_TEMP/fs-before" --after "$RUNNER_TEMP/fs-after" \
+            --files 128000 --per-directory 64 --runs 3 --distributed \
+            --parent "$RUNNER_TEMP" --output benchmark-results/distributed.json \
+            | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

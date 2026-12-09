@@ -160,7 +160,7 @@ pub(super) fn patch_directory(
         changed = true;
     }
     if changed {
-        delta.finish(codec, &untouched)?;
+        delta.finish(codec, &untouched, &mut decoder, &mut decoded)?;
     }
     Ok(changed)
 }
@@ -274,47 +274,90 @@ impl Delta<'_> {
 
     // Include buffered additions and removals for ID reuse and for multiple
     // patches in the same transaction.
-    fn has_untouched(&self, gram: u32, untouched: &HashSet<u64>) -> Result<bool> {
+    fn has_untouched(&self, gram: u32, untouched: &HashSet<u64>) -> Result<Option<bool>> {
         if untouched.is_empty() {
-            return Ok(false);
+            return Ok(Some(false));
         }
-        if self
-            .batch
-            .lists
-            .get(&gram)
-            .is_some_and(|ids| ids.iter().any(|id| untouched.contains(id)))
-        {
-            return Ok(true);
+        let added = self.batch.lists.get(&gram).map_or(&[][..], Vec::as_slice);
+        let removed = self.batch.removed.get(&gram).map_or(&[][..], Vec::as_slice);
+        // Bound global lookups by the number of local names we could scan.
+        let Some(budget) = (untouched.len() * BLOCK_SIZE).checked_sub(added.len() + removed.len())
+        else {
+            return Ok(None);
+        };
+        if added.iter().any(|id| untouched.contains(id)) {
+            return Ok(Some(true));
         }
         let mut select = self
             .connection
-            .prepare_cached("SELECT data FROM postings WHERE gram=?")?;
-        let mut rows = select.query([gram])?;
+            .prepare_cached("SELECT CASE WHEN n <= ? THEN data END FROM postings WHERE gram=?")?;
+        let mut rows = select.query(params![budget as i64, gram])?;
         let Some(row) = rows.next()? else {
-            return Ok(false);
+            return Ok(Some(false));
         };
-        let removed = self.batch.removed.get(&gram);
+        let data = row.get_ref(0)?;
+        if data == rusqlite::types::ValueRef::Null {
+            return Ok(None);
+        }
         let mut found = false;
-        visit_packed_ids(row.get_ref(0)?.as_blob()?, |id| {
-            if !found && untouched.contains(&id) && !removed.is_some_and(|ids| ids.contains(&id)) {
+        visit_packed_ids(data.as_blob()?, |id| {
+            if !found && untouched.contains(&id) && !removed.contains(&id) {
                 found = true;
             }
         })?;
-        Ok(found)
+        Ok(Some(found))
     }
 
-    fn finish(self, codec: &mut DirectoryGrams, untouched: &HashSet<u64>) -> Result<()> {
-        // Reverse gram lists are exact directory unions. Inspect only the
-        // possible losses; do not tokenize unchanged filenames.
+    fn finish(
+        self,
+        codec: &mut DirectoryGrams,
+        untouched: &HashSet<u64>,
+        decoder: &mut zstd::bulk::Decompressor<'_>,
+        decoded: &mut Vec<u8>,
+    ) -> Result<()> {
+        // Reverse gram lists are exact directory unions. Inspect only the possible losses.
         if self.added.is_empty() && self.removed.is_empty() {
             return Ok(());
         }
         let old = codec.read(self.connection, self.directory)?;
         let mut lost = HashSet::new();
+        let mut dense = HashSet::new();
         for &gram in self.removed.difference(&self.present) {
-            if !self.has_untouched(gram as u32, untouched)? {
-                lost.insert(gram);
+            match self.has_untouched(gram as u32, untouched)? {
+                Some(false) => {
+                    lost.insert(gram);
+                }
+                Some(true) => {}
+                None => {
+                    dense.insert(gram);
+                }
             }
+        }
+        if !dense.is_empty() {
+            // Resolve dense postings in one local pass, without visiting other directories.
+            let mut select = self.connection.prepare_cached(
+                "SELECT id,data,size,n FROM blocks WHERE directory=? ORDER BY id",
+            )?;
+            let mut rows = select.query([self.directory])?;
+            while !dense.is_empty() {
+                let Some(row) = rows.next()? else { break };
+                if !untouched.contains(&(row.get::<_, i64>(0)? as u64)) {
+                    continue;
+                }
+                decode_block(
+                    decoder,
+                    decoded,
+                    row.get_ref(1)?.as_blob()?,
+                    usize::try_from(row.get::<_, i64>(2)?)?,
+                    usize::try_from(row.get::<_, i64>(3)?)?,
+                    self.directory,
+                )?;
+                let names: Vec<_> = decoded[..decoded.len() - 1].split(|&b| b == 0).collect();
+                for gram in block_grams(self.prefix, &self.common, &names) {
+                    dense.remove(&u64::from(gram));
+                }
+            }
+            lost.extend(dense);
         }
         let mut next: Vec<_> = old
             .iter()

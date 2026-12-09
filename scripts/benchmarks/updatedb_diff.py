@@ -44,7 +44,8 @@ def inventory(command, expected):
     _, data, _ = run(command + ["search", "-0", "*"])
     actual = data.split(b"\0")[:-1]
     assert len(actual) == len(expected) and set(actual) == expected
-    for pattern in ("soil", "renamed_unique", "added_unique", "does_not_exist_xyz"):
+    for pattern in ("soil", "renamed_unique", "added_unique", "shared_delete_probe",
+                    "does_not_exist_xyz"):
         _, data, _ = run(command + ["search", "-0", pattern])
         actual = data.split(b"\0")[:-1]
         reference = {p for p in expected if pattern.encode() in p}
@@ -89,9 +90,13 @@ def main():
     parser.add_argument("--parent", default=str(Path.home() / ".cache"))
     parser.add_argument("--output", default="updatedb-diff-benchmark.json")
     parser.add_argument("--scope", choices=["full", "folder"], default="full")
+    parser.add_argument("--distributed", action="store_true",
+                        help="delete one file from every directory with shared filename grams")
     args = parser.parse_args()
     if min(args.files, args.per_directory, args.runs, args.jobs) < 1:
         parser.error("files, per-directory, runs and jobs must be positive")
+    if args.distributed and args.scope != "full":
+        parser.error("--distributed requires --scope full")
     parent = Path(args.parent).resolve()
     parent.mkdir(parents=True, exist_ok=True)
     output = Path(args.output).resolve()
@@ -125,7 +130,14 @@ def main():
             if i % args.per_directory == 0:
                 directory.mkdir()
                 expected.add(os.fsencode(directory))
-            path = directory / f"soil_station_{i:09d}_2024.nc"
+            name = f"soil_station_{i:09d}_2024.nc"
+            if args.distributed:
+                # Put the same grams in two different blocks of each directory.
+                if i % args.per_directory == 0:
+                    name = "a_shared_delete_probe_" + name
+                elif (i + 1) % args.per_directory == 0:
+                    name = "z_shared_delete_probe_" + name
+            path = directory / name
             path.touch()
             paths.append(path)
             expected.add(os.fsencode(path))
@@ -142,6 +154,8 @@ def main():
                 for i, p in enumerate(paths[:batch_size])
             ],
         }
+        if args.distributed:
+            cases = {"delete_one_per_directory": [(p, None) for p in paths[::args.per_directory]]}
         seed = base / "seed"
         seed.mkdir()
         db = seed / "bench.db"

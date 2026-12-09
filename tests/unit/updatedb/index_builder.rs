@@ -1816,6 +1816,59 @@ fn scoped_rename_preserves_unchanged_blocks_and_exact_postings() {
 }
 
 #[test]
+fn dense_postings_preserve_only_grams_in_the_updated_directory() {
+    let fixture = Fixture::new();
+    let root = &fixture.idx.root;
+    let affected = root.join("affected");
+    fs::create_dir(&affected).unwrap();
+    for n in 0..62 {
+        fs::write(affected.join(format!("m_{n:02}.nc")), b"").unwrap();
+    }
+    let deleted = affected.join("a_qzx_vjk.nc");
+    fs::write(&deleted, b"").unwrap();
+    fs::write(affected.join("z_vjk.nc"), b"").unwrap();
+    for n in 0..BLOCK_SIZE {
+        let other = root.join(format!("other_{n:02}"));
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("qzx_vjk.nc"), b"").unwrap();
+    }
+    update(&fixture.idx, None, false).unwrap();
+    let connection = Connection::open(&fixture.idx.database).unwrap();
+    let lost = grams(b"qzx")[0];
+    let kept = grams(b"vjk")[0];
+    for gram in [lost, kept] {
+        let n: i64 = connection
+            .query_row("SELECT n FROM postings WHERE gram=?", [gram], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(n > BLOCK_SIZE as i64);
+    }
+
+    fs::remove_file(deleted).unwrap();
+    update(&fixture.idx, Some(&affected), false).unwrap();
+    let id = connection
+        .query_row(
+            "SELECT id FROM directories WHERE path=?",
+            [b"affected"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut codec = DirectoryGrams::new(&connection).unwrap();
+    let keys = codec.read(&connection, id).unwrap();
+    assert!(!keys.contains(&u64::from(lost)));
+    assert!(keys.contains(&u64::from(kept)));
+    assert_eq!(
+        fixture.query(&["qzx"], true, false, false).len(),
+        BLOCK_SIZE
+    );
+    assert_eq!(
+        fixture.query(&["vjk"], true, false, false).len(),
+        BLOCK_SIZE + 1
+    );
+}
+
+#[test]
 fn borrowed_listing_diff_reuses_sparse_blocks_with_raw_names() {
     let fixture = Fixture::new();
     let root = &fixture.idx.root;

@@ -127,6 +127,10 @@ with tempfile.TemporaryDirectory(prefix='fs-native-e2e-') as temporary:
         assert encoded(root / 'nested') in named.stdout
         assert encoded(root / 'soil_ERA5.nc') not in named.stdout
     assert run('stats', '--path', str(root) + '-other').stdout.splitlines() == [b'     ENTRIES  DIRECTORY']
+    # A parent scan must refresh an explicit child once, even if listed first.
+    child = str(root / 'nested')
+    batch = run('index', '--folder', child, '--folder', str(root), '--folder', child, '--no-progress')
+    assert batch.stderr.count(b'dirs scanned') == 1 and b'2 dirs scanned' in batch.stderr, batch.stderr
     # Directory stamps intentionally have whole-second resolution.
     time.sleep(1.1)
     (root / 'nested/rain.nc').rename(root / 'nested/renamed.nc')

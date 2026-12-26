@@ -13,7 +13,7 @@ use fs_core::index_store::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
@@ -895,6 +895,20 @@ pub fn update_with_exclusions(
     jobs: u32,
     extra_exclusions: &[PathBuf],
 ) -> Result<UpdateReport> {
+    let mut scopes = scope.into_iter().map(Path::to_path_buf).collect();
+    update_folders(idx, &mut scopes, progress, jobs, extra_exclusions)
+}
+
+pub(crate) fn update_folders(
+    idx: &IndexConfig,
+    scopes: &mut BTreeSet<PathBuf>,
+    progress: bool,
+    jobs: u32,
+    extra_exclusions: &[PathBuf],
+) -> Result<UpdateReport> {
+    // Parents sort first. Unreached descendants stay queued for a separate pass.
+    let first = scopes.pop_first();
+    let scope = first.as_deref();
     if !idx.root.is_dir() {
         bail!("index root is not a directory: {}", idx.root.display());
     }
@@ -1073,8 +1087,9 @@ pub fn update_with_exclusions(
             directory_sql_elapsed += start.elapsed();
         }
         // An explicit folder refresh must see renames even when its stamp is unchanged.
+        let explicit = scope.is_some() && (directory == scan_root || scopes.remove(&directory));
         if !force
-            && !(scope.is_some() && directory == scan_root)
+            && !explicit
             && let Some(previous) = &previous
             && !refilter.contains(&previous.id)
             && stamp_matches(&previous.stamp, &before)
@@ -1112,7 +1127,7 @@ pub fn update_with_exclusions(
                             error.kind(),
                             std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                         );
-                        if directory == scan_root && vanished {
+                        if (explicit || directory == scan_root) && vanished {
                             return Err(error).with_context(|| {
                                 format!("cannot read {} (index unchanged)", directory.display())
                             });

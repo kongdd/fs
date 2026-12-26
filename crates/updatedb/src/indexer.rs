@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -60,29 +61,29 @@ pub fn build_indexes(
         }
         return Ok(());
     }
-    let mut selected = Vec::new();
+    let mut indexes: Vec<_> = cfg
+        .index
+        .iter()
+        .filter_map(|idx| Some((idx, fs::canonicalize(&idx.root).ok()?, BTreeSet::new())))
+        .collect();
     for folder in folders {
         let folder = fs::canonicalize(folder)
             .with_context(|| format!("cannot resolve folder {}", folder.display()))?;
         if !folder.is_dir() {
             bail!("not a directory: {}", folder.display());
         }
-        let (owner, root) = cfg
-            .index
-            .iter()
-            .filter_map(|idx| {
-                let root = fs::canonicalize(&idx.root).ok()?;
-                folder.starts_with(&root).then_some((idx, root))
-            })
-            .max_by_key(|(_, root)| root.components().count())
+        let (owner, root, scopes) = indexes
+            .iter_mut()
+            .filter(|(_, root, _)| folder.starts_with(root))
+            .max_by_key(|(_, root, _)| root.components().count())
             .with_context(|| {
                 format!(
                     "folder {} is outside all available index roots",
                     folder.display()
                 )
             })?;
-        if folder != root {
-            let relative = folder.strip_prefix(&root)?;
+        let relative = folder.strip_prefix(root.as_path())?;
+        if !relative.as_os_str().is_empty() {
             if relative.components().any(|part| {
                 owner
                     .filters
@@ -110,19 +111,21 @@ pub fn build_indexes(
                 bail!("build the main DB first: fs updatedb {}", owner.name);
             }
         }
-        if !selected.iter().any(|(_, path, _)| path == &folder) {
-            selected.push((owner, folder, root));
-        }
+        scopes.insert(owner.root.join(relative));
     }
-    for (idx, folder, root) in &selected {
-        if folder == root && !idx.database.is_file() {
+    for (idx, _, mut scopes) in indexes {
+        if scopes.is_empty() {
+            continue;
+        }
+        if scopes.contains(&idx.root) && !idx.database.is_file() {
             build_one(idx, progress, jobs)?;
-        } else {
-            let _lock = lock_database(&idx.database)?;
-            let scope = idx.root.join(folder.strip_prefix(root)?);
+            continue;
+        }
+        let _lock = lock_database(&idx.database)?;
+        while !scopes.is_empty() {
             let start = Instant::now();
             let report =
-                crate::index_builder::update_with_jobs(idx, Some(&scope), progress, jobs.into())?;
+                crate::index_builder::update_folders(idx, &mut scopes, progress, jobs.into(), &[])?;
             report.log_timings(start.elapsed());
         }
     }

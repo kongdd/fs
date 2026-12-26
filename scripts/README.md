@@ -1,21 +1,23 @@
 # 脚本
 
-均从仓库根目录运行。基准脚本需要 Unix；发布打包需要 Python 3.11+。每个 Python 脚本均支持 `--help`。
+从仓库根目录运行。基准测试需要 Unix，`config.py`、`updatedb.py unchanged` 和发布打包需要 Python 3.11+。各命令均支持 `--help`。
 
 ## benchmarks/
 
-- `native.py`：合成语料，原生与 plocate/旧二进制对照。
-- `init.py`：初始化建库前后对照。
-- `real.py`：真实语料副本测试，不修改源目录。
-- `config.py`：按配置选取真实目录进行计时。
-- `everything.py`：Everything 与 plocate 对照。
-- `plocate.py`：已配置数据库的日常工作负载；`--update / --folder` 会更新数据库。
-- `common.py`：共享子进程计时及 RSS 测量。
+| 入口 | 用途 |
+| --- | --- |
+| `updatedb.py init / diff / unchanged` | 对比新旧版本：首次建库、增删改名、无变化更新 |
+| `search.py --files / --root` | 用合成文件或只读真实目录测试建库和查询 |
+| `config.py --config` | 按配置选取一个索引，对比 Rust 与 plocate |
+| `plocate.py everything / workload` | 对比 Everything 与 plocate，或在已有索引上测查询和更新 |
+
+除 `plocate.py workload` 外，均使用临时数据库。`workload` 默认只查询，**`--update` 和 `--folder` 会写入配置指定的数据库**。`common.py` 是共享模块。
 
 ```sh
 cargo build --release --bin fs
-python3 scripts/benchmarks/native.py --fs target/release/fs --native-only
-python3 scripts/benchmarks/plocate.py --config config/updatedb_nas.toml --query soil
+python3 scripts/benchmarks/updatedb.py diff --before /tmp/fs-before
+python3 scripts/benchmarks/search.py --files 100000 --native-only
+python3 scripts/benchmarks/plocate.py workload --config config/updatedb_nas.toml --query soil
 ```
 
 ## 发布打包

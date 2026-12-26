@@ -51,12 +51,15 @@ with tempfile.TemporaryDirectory(prefix='fs-native-e2e-') as temporary:
                     r'finalize \d+\.\d{3}s · total \d+\.\d{2}s',
                     line.decode(),
                 ), line
+            assert b'building stats cache' not in result.stderr
             assert b' timings:' not in result.stderr
             assert not re.search(rb'(?m)^done .* in ', result.stderr)
         return result
 
-    # Missing DBs default to plocate; this suite explicitly builds Rust.
-    run('updatedb', 'init', '--no-progress')
+    init = run('updatedb', 'init', '--no-progress')
+    jobs = 8 if sys.platform == 'darwin' else 1
+    assert f'[rust, {jobs} threads]'.encode() in init.stderr
+    assert not (base / 'stats.db').exists()
     run('doctor') # Existing Rust indexes need no external tools.
     assert b'already exist' in run('index', 'init').stderr
     assert run('locate', '--files', '--ext', 'nc', 'soil').stdout
@@ -134,6 +137,9 @@ with tempfile.TemporaryDirectory(prefix='fs-native-e2e-') as temporary:
     assert run('search', 'fresh.txt').stdout == b''
     run('index', 'update', '--no-progress')
     assert run('search', 'fresh.txt').stdout
+    refreshed = run('stats', '-n10')
+    assert b'building stats cache' in refreshed.stderr
+    assert refreshed.stdout != initial_stats
     time.sleep(1.1)
     (root / 'fresh.txt').unlink()
     assert run('search', '-e', 'fresh.txt').stdout == b''

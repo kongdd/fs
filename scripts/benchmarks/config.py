@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Interleave fresh Rust/plocate builds for one index in a real configuration.
-
-The small config reader accepts JSON-style quoted strings/arrays used by the
-example config, not arbitrary TOML. The original config is passed through to the
-CLI with only the selected database path replaced. Unsupported arrays fail.
-"""
+"""Compare Rust and plocate for one configured index using isolated databases."""
 import argparse
 import datetime
 import hashlib
@@ -19,70 +14,9 @@ import statistics
 import subprocess
 import tempfile
 import time
+import tomllib
 
-
-def array(text, key, default):
-    match = re.search(r'^\s*' + key + r'\s*=\s*(\[.*?\])', text, re.M | re.S)
-    if not match:
-        return default
-    # Strip comments without stripping '#' inside a quoted directory name.
-    value = match[1]
-    result, quoted, escape, comment = [], False, False, False
-    for char in value:
-        if comment:
-            if char == '\n':
-                comment = False
-                result.append(char)
-            continue
-        if char == '#' and not quoted:
-            comment = True
-            continue
-        result.append(char)
-        if escape:
-            escape = False
-        elif char == '\\' and quoted:
-            escape = True
-        elif char == '"':
-            quoted = not quoted
-    parsed = json.loads(re.sub(r',\s*\]', ']', ''.join(result)))
-    if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
-        raise ValueError('expected string array for ' + key)
-    return parsed
-
-
-def field(text, key):
-    match = re.search(r'^\s*' + key + r'\s*=\s*("(?:[^"\\]|\\.)*")\s*(?:#.*)?$', text, re.M)
-    if not match:
-        raise ValueError('missing quoted field: ' + key)
-    return json.loads(match[1])
-
-
-def snapshot(root, exclusions, paths):
-    root = os.fsencode(root)
-    names = {os.fsencode(name) for name in exclusions}
-    blocked_paths = [os.fsencode(path) for path in paths]
-    included, pruned = {root}, set()
-    directories = 0
-
-    def blocked(path):
-        return any(path == item or path.startswith(item.rstrip(b'/') + b'/') for item in blocked_paths)
-
-    def fail(error):
-        raise error
-
-    for parent, dirs, files in os.walk(root, followlinks=False, onerror=fail):
-        directories += 1
-        retained = []
-        for name in dirs:
-            path = os.path.join(parent, name)
-            if (name in names or blocked(path)) and not os.path.islink(path):
-                pruned.add(path)
-            elif not blocked(path):
-                retained.append(name)
-                included.add(path)
-        dirs[:] = retained
-        included.update(os.path.join(parent, name) for name in files if not blocked(os.path.join(parent, name)))
-    return included, pruned, directories
+import common as bench
 
 
 def filtered(paths, extensions, files, excluded_paths=()):
@@ -131,14 +65,7 @@ def measure(command, profiling):
 
 def check(command, expected):
     data = subprocess.check_output(command + ['search', '-0', '*'])
-    if data and not data.endswith(b'\0'):
-        raise AssertionError('incomplete NUL results')
-    paths = data.split(b'\0')[:-1]
-    actual = set(paths)
-    if len(actual) != len(paths) or actual != expected:
-        raise AssertionError(('result mismatch', len(paths), len(expected),
-                              'missing', sorted(expected - actual)[:3],
-                              'extra', sorted(actual - expected)[:3]))
+    bench.check(data, expected, 'full inventory')
 
 
 def main():
@@ -155,21 +82,27 @@ def main():
         parser.error('run counts must be positive')
     source = pathlib.Path(args.config).resolve(strict=True)
     binary = str(pathlib.Path(args.fs).resolve(strict=True))
-    parts = source.read_text().split('[[index]]')
-    selected = next(part for part in parts[1:] if field(part, 'name') == args.index)
-    root = pathlib.Path(field(selected, 'root')).resolve(strict=True)
-    original_db = pathlib.Path(field(selected, 'database')).resolve()
-    parent = original_db.parent
+    settings = tomllib.loads(source.read_text())
+    selected = next((idx for idx in settings['index'] if idx['name'] == args.index), None)
+    if selected is None:
+        parser.error(f'unknown index: {args.index}')
+    root = pathlib.Path(selected['root']).resolve(strict=True)
+    if 'database' in selected:
+        parent = pathlib.Path(selected['database']).resolve().parent
+    else:
+        parent = pathlib.Path(settings['outdir']).resolve()
     output = pathlib.Path(args.output).resolve()
     if not root.is_dir() or not parent.is_dir() or parent == root or root in parent.parents or root == output or root in output.parents:
         parser.error('root must be a directory; database storage/output must be outside root')
     if not shutil.which('plocate') or not shutil.which('updatedb'):
         parser.error('plocate and updatedb are required')
-    excludes = array(selected, 'exclude_dirs', array(parts[0], 'exclude_dirs', []))
-    extensions = array(selected, 'exclude_extensions', array(parts[0], 'exclude_extensions', []))
-    files = array(selected, 'exclude_files', array(parts[0], 'exclude_files', []))
-    paths = [pathlib.Path(path) if pathlib.Path(path).is_absolute() else root / path
-             for path in array(selected, 'exclude_paths', array(parts[0], 'exclude_paths', []))]
+    defaults = settings.get('filters', {})
+    filters = {key: selected.get(key, defaults.get(key, []))
+               for key in ('exclude_dirs', 'exclude_extensions', 'exclude_files', 'exclude_paths')}
+    excludes = filters['exclude_dirs']
+    extensions = filters['exclude_extensions']
+    files = filters['exclude_files']
+    paths = [root / path for path in filters['exclude_paths']]
     report = {'started_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
               'status': 'inventory', 'config': str(source), 'config_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
               'binary': binary, 'binary_sha256': hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest(),
@@ -180,7 +113,7 @@ def main():
               'platform': platform.platform(), 'load_start': os.getloadavg(),
               'tools': {tool: subprocess.check_output([tool, '--version'], text=True).splitlines()[0]
                         for tool in ['plocate', 'updatedb']},
-              'note': 'Inventory prewarms directory metadata for BOTH engines; no caches cleared, not a cold-disk benchmark. Fresh DB per trial, alternating first engine, same storage filesystem. Single-index isolated config preserves filters but excludes other-index union refresh. CLI includes startup, GNU time and stats. Per-engine result sets and stats totals verified; plocate retains pruned markers and omits root. Profiling is opt-in and background worker/consumer times overlap; enumerate includes file_type/allocation/pruning, send includes queue backpressure. Source path inventories rechecked at end, not content/mtime fingerprints.',
+              'note': 'Inventory prewarms directory metadata for BOTH engines; no caches cleared, not a cold-disk benchmark. Fresh DB per trial, alternating first engine, same storage filesystem. Single-index isolated config preserves filters. CLI includes startup and GNU time; stats queried separately. Per-engine result sets and stats totals verified; plocate retains pruned markers and omits root. Profiling is opt-in and background worker/consumer times overlap; enumerate includes file_type/allocation/pruning, send includes queue backpressure. Source path inventories rechecked at end, not content/mtime fingerprints.',
               'engines': {engine: {'init': [], 'updates': []} for engine in ['rust', 'plocate']}}
 
     def save():
@@ -189,7 +122,7 @@ def main():
 
     save()
     start = time.perf_counter()
-    inventory, pruned, directories = snapshot(root, excludes, paths)
+    inventory, directories, pruned = bench.snapshot(root, excludes, paths)
     report['inventory'] = {'entries': len(inventory), 'directories': directories, 'pruned_markers': len(pruned),
                            'seconds': time.perf_counter() - start,
                            'sha256': hashlib.sha256(b'\0'.join(sorted(inventory))).hexdigest()}
@@ -210,13 +143,11 @@ def main():
                     if storage.exists():
                         shutil.rmtree(storage)
                     storage.mkdir()
-                    database = storage / 'index.db'
-                    config = storage / 'config.toml'
-                    text = re.sub(r'^\s*database\s*=.*$', 'database=' + json.dumps(str(database)), selected, flags=re.M)
-                    config.write_text(parts[0] + '[[index]]' + text)
+                    config, database = bench.configure(storage, root, name=args.index, **filters)
                     command = [binary, '-c', str(config)]
                     commands[engine], databases[engine] = command, database
                     sample = measure(command + ['index', 'init', args.index, '--engine', engine, '--no-progress'], args.scan_profile and engine == 'rust')
+                    subprocess.run(command + ['stats'], check=True, capture_output=True)
                     sample.update({'trial': trial, 'index_bytes': database.stat().st_size,
                                    'stats_bytes': (storage / 'stats.db').stat().st_size})
                     check(command, expected[engine])
@@ -240,7 +171,7 @@ def main():
                     report['engines'][engine]['updates'].append(sample)
                     print(engine, 'update', trial, round(sample['seconds'], 3), flush=True)
                     save()
-        final, final_pruned, _ = snapshot(root, excludes, paths)
+        final, _, final_pruned = bench.snapshot(root, excludes, paths)
         if final != inventory or final_pruned != pruned:
             raise RuntimeError('source path inventory changed; results invalid')
         report['source_inventory_unchanged'] = True

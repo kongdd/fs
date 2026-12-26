@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Read-only real-directory benchmark; all indexes use isolated NAS storage."""
+"""Benchmark search and indexing on generated files or a read-only directory."""
 import argparse
 import collections
 import fnmatch
 import hashlib
-import importlib.util
 import json
 import os
 import pathlib
@@ -16,42 +15,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
-spec = importlib.util.spec_from_file_location('native_bench', pathlib.Path(__file__).with_name('native.py'))
-bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
-
-
-def snapshot(root, exclusions):
-    """Byte-safe inventory, without following directory symlinks."""
-    paths = {os.fsencode(root)}
-    directories = 0
-    pruned = set()
-
-    def fail(error):
-        raise error
-
-    for directory, dirs, files in os.walk(os.fsencode(root), followlinks=False, onerror=fail):
-        blocked = {name for name in dirs if name in exclusions
-                   and not os.path.islink(os.path.join(directory, name))}
-        pruned.update(os.path.join(directory, name) for name in blocked)
-        dirs[:] = [name for name in dirs if name not in blocked]
-        directories += 1
-        paths.update(os.path.join(directory, name) for name in dirs + files)
-    return paths, directories, pruned
-
-
-def check(data, expected, label, limit=None):
-    if data and not data.endswith(b'\0'):
-        raise AssertionError((label, 'incomplete NUL output'))
-    found = data.split(b'\0')[:-1]
-    unique = set(found)
-    if len(found) != len(unique):
-        raise AssertionError((label, 'duplicate results'))
-    correct = unique == expected if limit is None else len(found) == min(limit, len(expected)) and unique <= expected
-    if not correct:
-        raise AssertionError((label, len(found), len(expected),
-                              'missing', sorted(expected - unique)[:5],
-                              'unexpected', sorted(unique - expected)[:5]))
+import common as bench
 
 
 def distribution(samples):
@@ -61,9 +25,49 @@ def distribution(samples):
             'max_peak_rss_kib': max(sample['peak_rss_kib'] or 0 for sample in samples) or None}
 
 
+def queries_for(expected, synthetic):
+    if synthetic:
+        return [
+            ('rare', '0000123', lambda p, n: b'0000123' in n, None),
+            ('common', 'soil', lambda p, n: b'soil' in n, None),
+            ('and', 'soil 2024', lambda p, n: b'soil' in n and b'2024' in n, None),
+            ('missing', 'does_not_exist_xyz', lambda p, n: b'does_not_exist_xyz' in n, None),
+            ('short', 'nc', lambda p, n: b'nc' in n, None),
+            ('glob', '*rain*.tif', lambda p, n: fnmatch.fnmatchcase(n, b'*rain*.tif'), None),
+            ('limited', 'soil', lambda p, n: b'soil' in n, 50),
+        ]
+    names = {path: path.rsplit(b'/', 1)[-1].lower() for path in expected}
+    frequencies = collections.Counter(names.values())
+    rare = next((name for name in sorted(frequencies) if frequencies[name] == 1 and len(name) >= 12
+                 and all(c in b'abcdefghijklmnopqrstuvwxyz0123456789_.-' for c in name)), None)
+    queries = [
+        ('rare', rare.decode() if rare else '', lambda p, n: rare in n, None),
+        ('common', 'readme', lambda p, n: b'readme' in n, None),
+        ('soil', 'soil', lambda p, n: b'soil' in n, None),
+        ('and', 'readme md', lambda p, n: b'readme' in n and b'md' in n, None),
+        ('or', 'soil | rain', lambda p, n: b'soil' in n or b'rain' in n, None),
+        ('missing', 'fs_missing_7e39af3b', lambda p, n: b'fs_missing_7e39af3b' in n, None),
+        ('short', 'py', lambda p, n: b'py' in n, None),
+        ('glob', '*.csv', lambda p, n: fnmatch.fnmatchcase(n, b'*.csv'), None),
+        ('extension', 'ext:py', lambda p, n: n.endswith(b'.py'), None),
+        ('path', 'path:USGS', lambda p, n: b'usgs' in p.lower(), None),
+        ('limited', 'readme', lambda p, n: b'readme' in n, 50),
+        ('all', '*', lambda p, n: True, None),
+        ('negation', '!py', lambda p, n: b'py' not in n, None),
+        ('short_limited', 'py', lambda p, n: b'py' in n, 50),
+        ('regex_scan', '.*py.*', lambda p, n: b'py' in n, None),
+    ]
+    if rare is None:
+        queries = [query for query in queries if query[0] != 'rare']
+    return queries
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--root', help='Existing directory; never modified')
+    source.add_argument('--files', type=int, help='Generate this many files and time a rename')
+    parser.add_argument('--settle', type=float, default=3, help='Pause before queries, in seconds')
     parser.add_argument('--fs', default='target/release/fs')
     parser.add_argument('--before', help='Compare saved Rust executable against --fs on the same native DB')
     parser.add_argument('--with-plocate', action='store_true', help='Also query plocate in the same --before run (three-way comparison)')
@@ -74,31 +78,43 @@ def main():
     parser.add_argument('--runs', type=int, default=21, help='Repeated query samples, excluding first and warmups')
     parser.add_argument('--warmup', type=int, default=3)
     parser.add_argument('--native-only', action='store_true')
-    parser.add_argument('--query', action='append', choices=['rare', 'common', 'soil', 'and', 'or', 'missing', 'short', 'glob', 'extension', 'path', 'limited', 'all', 'negation', 'short_limited', 'regex_scan'], help='Run only these query labels (repeatable); default: all')
-    parser.add_argument('--output', default='docs/updatedb/real-benchmark.json.txt')
+    parser.add_argument('--query', action='append', help='Run only these query labels (repeatable); default: all')
+    parser.add_argument('--output', default='search-benchmark.json')
     args = parser.parse_args()
     if min(args.init_runs, args.update_runs, args.runs) < 1 or args.warmup < 0:
         parser.error('run counts must be positive, warmup must be nonnegative')
     if args.with_plocate and (not args.before or args.native_only):
         parser.error('--with-plocate requires --before and cannot be combined with --native-only')
-    root = pathlib.Path(args.root).resolve(strict=True)
+    if args.settle < 0 or (args.files is not None and args.files < 1):
+        parser.error('settle must be nonnegative and files must be positive')
+    if args.files is not None and args.exclude_dir:
+        parser.error('--exclude-dir requires --root')
     parent = pathlib.Path(args.parent).resolve(strict=True)
     output = pathlib.Path(args.output).resolve()
-    if not root.is_dir() or not parent.is_dir():
-        parser.error('root and parent must be directories')
-    if parent == root or root in parent.parents or output == root or root in output.parents:
-        parser.error('storage and report must be outside the scanned root')
+    if not parent.is_dir():
+        parser.error('parent must be a directory')
+    if args.root is not None:
+        root = pathlib.Path(args.root).resolve(strict=True)
+        if not root.is_dir() or any(p == root or root in p.parents for p in (parent, output)):
+            parser.error('root must be a directory; storage and report must be outside it')
+        benchmark(args, parser, root, parent, output)
+    else:
+        with tempfile.TemporaryDirectory(prefix='fs-corpus-', dir=parent) as tmp:
+            root = pathlib.Path(tmp) / 'files'
+            bench.generate(root, args.files)
+            benchmark(args, parser, root, parent, output)
+
+
+def benchmark(args, parser, root, parent, output):
     exclusions = args.exclude_dir if args.exclude_dir is not None else ['@eaDir']
     if any('/' in name or not name for name in exclusions):
         parser.error('exclude-dir must be a nonempty basename')
     binary = str(pathlib.Path(args.fs).resolve(strict=True))
-    if pathlib.Path('/usr/bin/time').exists() and b'GNU Time' in subprocess.run(
-            ['/usr/bin/time', '--version'], capture_output=True).stdout:
-        bench.GNU_TIME = '/usr/bin/time'
     before = str(pathlib.Path(args.before).resolve(strict=True)) if args.before else None
     engines = ['before', 'after'] if before else (['rust'] if args.native_only else ['rust', 'plocate'])
     if args.with_plocate:
         engines.append('plocate')
+
     def engine_order(trial):
         if len(engines) == 2:
             return engines if trial % 2 == 0 else list(reversed(engines))
@@ -121,8 +137,11 @@ def main():
               'init_runs': args.init_runs, 'update_runs': args.update_runs,
               'query_runs': args.runs, 'warmups': args.warmup,
               'query_order': 'Two engines alternate; three engines rotate through all six permutations.',
-              'note': 'Read-only source. No caches cleared; inventory warms directory metadata before builds. Fresh DB each init, alternating engine order. CLI timings include process startup, output to a temporary file, GNU time and stats refresh for index commands. Queries use default Everything ASCII-insensitive basename semantics (path: explicitly uses full path), except regex_scan which uses --regex with default basename scope. P50/P95 exclude first query and warmups. Source inventory verified again at end. No changed-directory update test: source is never modified. RSS is GNU time peak, not summed process-tree RSS.',
+              'note': 'Read-only source. No caches cleared; inventory warms directory metadata before builds. Fresh DB each init, alternating engine order. CLI timings include process startup, output to a temporary file, GNU time. Stats queried separately. Queries use default Everything ASCII-insensitive basename semantics (path: explicitly uses full path), except regex_scan which uses --regex with default basename scope. P50/P95 exclude first query and warmups. Source inventory verified again at end. RSS is GNU time peak, not summed process-tree RSS.',
               'engines': {engine: {'init': [], 'unchanged_update': [], 'queries': {}} for engine in engines}}
+    if args.files:
+        report['files'] = args.files
+        report['note'] = report['note'].replace('Read-only source.', 'Generated corpus with one rename.')
     if before:
         report['before_binary_sha256'] = hashlib.sha256(pathlib.Path(before).read_bytes()).hexdigest()
         report['note'] += ' Before/after queries share the final after native DB; both versions verify its full inventory.'
@@ -134,7 +153,7 @@ def main():
         output.write_text(json.dumps(report, indent=2, ensure_ascii=True) + '\n')
 
     start = time.perf_counter()
-    expected, directories, pruned = snapshot(root, {os.fsencode(name) for name in exclusions})
+    expected, directories, pruned = bench.snapshot(root, exclusions)
     universes = {engine: expected if backends[engine] == 'rust'
                  else (expected - {os.fsencode(root)}) | pruned for engine in engines}
     report['index_semantics'] = 'Rust includes root and omits pruned directory markers; updatedb omits root but retains pruned directory markers. Exact per-engine inventories are validated, not silently normalized.'
@@ -156,18 +175,15 @@ def main():
                 if storage.exists():
                     shutil.rmtree(storage)
                 storage.mkdir()
-                database = storage / 'index.db'
-                config = storage / 'config.toml'
-                config.write_text('[filters]\nexclude_dirs=' + json.dumps(exclusions) +
-                                  '\n[[index]]\nname="bench"\nroot=' + json.dumps(str(root)) +
-                                  '\ndatabase=' + json.dumps(str(database)) + '\n')
+                config, database = bench.configure(storage, root, exclude_dirs=exclusions)
                 command = [binaries[engine], '-c', str(config)]
                 commands[engine], databases[engine] = command, database
                 sample, _ = bench.measure(command + ['index', 'update', '--engine', backends[engine], '--no-progress'])
+                subprocess.run(command + ['stats'], check=True, capture_output=True)
                 sample.update({'trial': trial, 'index_bytes': database.stat().st_size,
                                'stats_bytes': database.with_name('stats.db').stat().st_size})
                 data = subprocess.check_output(command + ['search', '-0', '*'])
-                check(data, universes[engine], (engine, 'init', trial))
+                bench.check(data, universes[engine], (engine, 'init', trial))
                 report['engines'][engine]['init'].append(sample)
                 print(engine, 'init', sample, flush=True)
                 save()
@@ -177,39 +193,36 @@ def main():
                 report['engines'][engine]['unchanged_update'].append(sample)
                 print(engine, 'unchanged_update', trial, sample, flush=True)
             save()
+        if args.files:
+            # Only generated corpora are writable. Force a different whole-second stamp.
+            original = root / 'group_00000/soil_station_0000000_2024.nc'
+            renamed = original.with_name('soil_renamed_0000000_2024.nc')
+            stamp = original.parent.stat().st_mtime - 2
+            original.rename(renamed)
+            os.utime(original.parent, (stamp, stamp))
+            expected.remove(os.fsencode(original))
+            expected.add(os.fsencode(renamed))
+            for engine in engines:
+                command = commands[engine]
+                sample, _ = bench.measure(command + ['index', 'update', '--engine', backends[engine], '--no-progress'])
+                report['engines'][engine]['one_directory_changed'] = sample
+                universes[engine] = expected if backends[engine] == 'rust' else expected - {os.fsencode(root)}
+                bench.check(subprocess.check_output(command + ['search', '-0', '*']), universes[engine], engine)
+                subprocess.run(command + ['stats'], check=True, capture_output=True)
         if before:
             # Query both executables against exactly the same persisted index.
             commands['before'] = [before, '-c', commands['after'][2]]
             for engine in ['before', 'after']:
-                check(subprocess.check_output(commands[engine] + ['search', '-0', '*']),
+                bench.check(subprocess.check_output(commands[engine] + ['search', '-0', '*']),
                       universes[engine], (engine, 'shared native DB'))
-        names = {path: path.rsplit(b'/', 1)[-1].lower() for path in expected}
-        frequencies = collections.Counter(names.values())
-        rare = next((name for name in sorted(frequencies) if frequencies[name] == 1 and len(name) >= 12
-                     and all(c in b'abcdefghijklmnopqrstuvwxyz0123456789_.-' for c in name)), None)
-        queries = [
-            ('rare', rare.decode() if rare else '', lambda p, n: rare in n, None),
-            ('common', 'readme', lambda p, n: b'readme' in n, None),
-            ('soil', 'soil', lambda p, n: b'soil' in n, None),
-            ('and', 'readme md', lambda p, n: b'readme' in n and b'md' in n, None),
-            ('or', 'soil | rain', lambda p, n: b'soil' in n or b'rain' in n, None),
-            ('missing', 'fs_missing_7e39af3b', lambda p, n: b'fs_missing_7e39af3b' in n, None),
-            ('short', 'py', lambda p, n: b'py' in n, None),
-            ('glob', '*.csv', lambda p, n: fnmatch.fnmatchcase(n, b'*.csv'), None),
-            ('extension', 'ext:py', lambda p, n: n.endswith(b'.py'), None),
-            ('path', 'path:USGS', lambda p, n: b'usgs' in p.lower(), None),
-            ('limited', 'readme', lambda p, n: b'readme' in n, 50),
-            ('all', '*', lambda p, n: True, None),
-            ('negation', '!py', lambda p, n: b'py' not in n, None),
-            ('short_limited', 'py', lambda p, n: b'py' in n, 50),
-            ('regex_scan', '.*py.*', lambda p, n: b'py' in n, None),
-        ]
-        if rare is None:
-            queries = [query for query in queries if query[0] != 'rare']
+        queries = queries_for(expected, args.files)
         if args.query:
+            missing = set(args.query) - {q[0] for q in queries}
+            if missing:
+                parser.error(f'queries unavailable for this corpus: {sorted(missing)}')
             queries = [query for query in queries if query[0] in args.query]
         report['query_labels'] = [query[0] for query in queries]
-        time.sleep(3)
+        time.sleep(args.settle)
         for label, expression, predicate, limit in queries:
             oracles = {engine: {path for path in universes[engine]
                                 if predicate(path, path.rsplit(b'/', 1)[-1].lower())}
@@ -220,7 +233,7 @@ def main():
                 if label == 'regex_scan':
                     extra.append('--regex')
                 sample, data = bench.measure(commands[engine] + ['search', '-0'] + extra + [expression])
-                check(data, oracles[engine], (engine, label), limit)
+                bench.check(data, oracles[engine], (engine, label), limit)
                 return sample
 
             first = {engine: query(engine) for engine in engines}
@@ -242,16 +255,17 @@ def main():
                 print(engine, label, 'P50=%.2fms P95=%.2fms matches=%d' % (row['p50_ms'], row['p95_ms'], row['matches']), flush=True)
             save()
         for engine in engines:
-            check(subprocess.check_output(commands[engine] + ['search', '-0', '*']), universes[engine], (engine, 'final'))
+            bench.check(subprocess.check_output(commands[engine] + ['search', '-0', '*']), universes[engine], (engine, 'final'))
             row = report['engines'][engine]
             row['init_summary'] = distribution(row['init'])
             row['update_summary'] = distribution(row['unchanged_update'])
             row['index_bytes'] = databases[engine].stat().st_size
             row['stats_bytes'] = databases[engine].with_name('stats.db').stat().st_size
-    final_paths, _, final_pruned = snapshot(root, {os.fsencode(name) for name in exclusions})
+    final_paths, _, final_pruned = bench.snapshot(root, exclusions)
     if final_paths != expected or final_pruned != pruned:
         raise RuntimeError('source path inventory changed during benchmark; results are not valid')
-    report['source_inventory_unchanged'] = True
+    if args.root is not None:
+        report['source_inventory_unchanged'] = True
     report['load_end'] = os.getloadavg()
     report['finished_utc'] = datetime.now(timezone.utc).isoformat()
     save()

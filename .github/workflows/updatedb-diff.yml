@@ -40,13 +40,13 @@ jobs:
           set -euo pipefail
           mkdir -p benchmark-results
           for layout in 100000 1000; do
-            python3 scripts/benchmarks/updatedb_diff.py \
+            python3 scripts/benchmarks/updatedb.py diff \
               --before "$RUNNER_TEMP/fs-before" --after "$RUNNER_TEMP/fs-after" \
               --files 100000 --per-directory "$layout" --runs 7 \
               --parent "$RUNNER_TEMP" --output "benchmark-results/layout-$layout.json" \
               | tee -a "$GITHUB_STEP_SUMMARY"
           done
-          python3 scripts/benchmarks/updatedb_diff.py \
+          python3 scripts/benchmarks/updatedb.py diff \
             --before "$RUNNER_TEMP/fs-before" --after "$RUNNER_TEMP/fs-after" \
             --files 128000 --per-directory 64 --runs 3 --distributed \
             --parent "$RUNNER_TEMP" --output benchmark-results/distributed.json \

@@ -60,7 +60,7 @@ enum Commands {
             short = 'j',
             long,
             global = true,
-            default_value_t = 1,
+            default_value_t = if cfg!(target_os = "macos") { 8 } else { 1 },
             value_parser = clap::value_parser!(u16).range(1..)
         )]
         jobs: u16,
@@ -338,8 +338,6 @@ fn run() -> Result<()> {
                 matches!(engine, IndexEngine::Rust),
                 jobs,
             )?;
-            stats::refresh(&cfg, &names)
-                .context("index databases updated, but statistics refresh failed")?;
             ui::log(
                 ui::Tone::Summary,
                 format_args!("total elapsed: {:.2}s", started.elapsed().as_secs_f64()),

@@ -120,42 +120,52 @@ impl DirectorySnapshot {
         } else {
             " WHERE d.path=?1 OR (d.path>=?2 AND d.path<?3)"
         };
-        let mut snapshot = Self::default();
-        let mut select = connection.prepare(&format!(
-            "SELECT d.id,d.path,d.stamp FROM directories d{condition}"
+        // Merge the two primary-key scans by directory ID. Child markers must
+        // survive even when the child itself was unreadable and has no row.
+        let mut directories = connection.prepare(&format!(
+            "SELECT d.id,d.path,d.stamp FROM directories d{condition} ORDER BY d.id"
         ))?;
-        let mut rows = if scope.is_empty() {
-            select.query([])?
+        let mut children = if scope.is_empty() {
+            connection.prepare("SELECT directory,name FROM children ORDER BY directory,name")?
         } else {
-            select.query(params![scope, &lower, &upper])?
+            connection.prepare(&format!(
+                "SELECT directory,name FROM children
+                 WHERE directory IN (SELECT d.id FROM directories d{condition})
+                 ORDER BY directory,name"
+            ))?
         };
+        let bounds = params![scope, &lower, &upper];
+        let args = if scope.is_empty() { &[][..] } else { bounds };
+        let mut rows = directories.query(args)?;
+        let mut children = children.query(args)?;
+        let mut child = children.next()?;
+        let mut snapshot = Self::default();
+        if scope.is_empty() {
+            let count: i64 =
+                connection.query_row("SELECT count(*) FROM directories", [], |r| r.get(0))?;
+            snapshot.directories.reserve(usize::try_from(count)?);
+        }
         while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            let mut names = Vec::new();
+            while let Some(entry) = child {
+                let parent: i64 = entry.get(0)?;
+                if parent > id {
+                    break;
+                }
+                if parent == id {
+                    names.push(os_string(entry.get(1)?)?);
+                }
+                child = children.next()?;
+            }
             snapshot.directories.insert(
                 row.get(1)?,
                 StoredDirectory {
-                    id: row.get(0)?,
+                    id,
                     stamp: row.get(2)?,
-                    children: Vec::new(),
+                    children: names,
                 },
             );
-        }
-        // A single scan replaces one children query per reused directory. Keep
-        // children with no directory row too: they may have been unreadable at
-        // initialization and still need to be checked on the next update.
-        let mut select = connection.prepare(&format!(
-            "SELECT d.path,c.name FROM children c JOIN directories d ON d.id=c.directory{condition}
-             ORDER BY c.directory,c.name"
-        ))?;
-        let mut rows = if scope.is_empty() {
-            select.query([])?
-        } else {
-            select.query(params![scope, &lower, &upper])?
-        };
-        while let Some(row) = rows.next()? {
-            let path = row.get_ref(0)?.as_blob()?;
-            if let Some(directory) = snapshot.directories.get_mut(path) {
-                directory.children.push(os_string(row.get(1)?)?);
-            }
         }
         Ok(snapshot)
     }

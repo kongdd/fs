@@ -850,26 +850,15 @@ fn clear_postings(
 }
 
 fn retain_indexed(
-    snapshot: &incremental::DirectorySnapshot,
+    snapshot: &mut incremental::DirectorySnapshot,
     paths: &DirectoryPaths,
     directory: &Path,
-    id: i64,
-    visited: &mut HashSet<i64>,
 ) -> Result<()> {
-    let mut stack = vec![(id, directory.to_path_buf())];
-    while let Some((id, directory)) = stack.pop() {
-        visited.insert(id);
+    let mut stack = vec![directory.to_path_buf()];
+    while let Some(directory) = stack.pop() {
         let stored = paths.encode(&directory)?;
-        if let Some(previous) = snapshot.directories.get(stored.as_ref()) {
-            for name in &previous.children {
-                let child = directory.join(name);
-                let stored = paths.encode(&child)?;
-                if let Some(previous) = snapshot.directories.get(stored.as_ref())
-                    && !visited.contains(&previous.id)
-                {
-                    stack.push((previous.id, child));
-                }
-            }
+        if let Some(previous) = snapshot.directories.remove(stored.as_ref()) {
+            stack.extend(previous.children.iter().map(|name| directory.join(name)));
         }
     }
     Ok(())
@@ -995,7 +984,6 @@ pub fn update_with_exclusions(
     let mut stat_pool =
         (existing && jobs > 1).then(|| scan::StatPool::new(&idx.root, jobs as usize));
     let mut stat_ready = Vec::new();
-    let mut visited = HashSet::with_capacity(snapshot.directories.len());
     let mut report = UpdateReport {
         scan_elapsed: snapshot_elapsed,
         ..Default::default()
@@ -1070,16 +1058,7 @@ pub fn update_with_exclusions(
                     scan::warn_unreadable(&directory, &error);
                     report.skipped += 1;
                     if existing && !vanished {
-                        let stored = paths.encode(&directory)?;
-                        if let Some(previous) = snapshot.directories.get(stored.as_ref()) {
-                            retain_indexed(
-                                &snapshot,
-                                &paths,
-                                &directory,
-                                previous.id,
-                                &mut visited,
-                            )?;
-                        }
+                        retain_indexed(&mut snapshot, &paths, &directory)?;
                     }
                     continue;
                 }
@@ -1088,21 +1067,18 @@ pub fn update_with_exclusions(
         };
         let sql_start = profiling.then(Instant::now);
         let stored_path = paths.encode(&directory)?;
-        let previous = snapshot.directories.get(stored_path.as_ref());
+        // Consume visited rows so only deleted directories remain at finalization.
+        let previous = snapshot.directories.remove(stored_path.as_ref());
         if let Some(start) = sql_start {
             directory_sql_elapsed += start.elapsed();
-        }
-        if let Some(previous) = previous {
-            visited.insert(previous.id);
         }
         // An explicit folder refresh must see renames even when its stamp is unchanged.
         if !force
             && !(scope.is_some() && directory == scan_root)
-            && previous.is_some_and(|previous| {
-                !refilter.contains(&previous.id) && stamp_matches(&previous.stamp, &before)
-            })
+            && let Some(previous) = &previous
+            && !refilter.contains(&previous.id)
+            && stamp_matches(&previous.stamp, &before)
         {
-            let previous = previous.expect("reused directory has a stored stamp");
             pending.extend(
                 previous
                     .children
@@ -1144,16 +1120,11 @@ pub fn update_with_exclusions(
                         scan::warn_unreadable(&directory, &error);
                         report.skipped += 1;
                         if let Some(previous) = previous {
-                            if vanished {
-                                visited.remove(&previous.id);
-                            } else {
-                                retain_indexed(
-                                    &snapshot,
-                                    &paths,
-                                    &directory,
-                                    previous.id,
-                                    &mut visited,
-                                )?;
+                            snapshot
+                                .directories
+                                .insert(stored_path.into_owned(), previous);
+                            if !vanished {
+                                retain_indexed(&mut snapshot, &paths, &directory)?;
                             }
                         }
                         continue;
@@ -1164,6 +1135,7 @@ pub fn update_with_exclusions(
             let index_start = Instant::now();
             // Unreadable new directories have no blocks or reverse grams. Do
             // not insert a row that finalization would mistake for indexed data.
+            let previous = previous.as_ref();
             let id = if let Some(previous) = previous {
                 previous.id
             } else {
@@ -1172,9 +1144,6 @@ pub fn update_with_exclusions(
                     .execute(params![stored_path.as_ref(), &before])?;
                 transaction.last_insert_rowid()
             };
-            if existing {
-                visited.insert(id);
-            }
             // Reconcile existing child markers by name rather than deleting
             // every child row when a single filename changes.
             let mut old_children = previous
@@ -1358,10 +1327,8 @@ pub fn update_with_exclusions(
         );
     }
     let finalize_start = Instant::now();
-    let unchanged = existing
-        && !filters_changed
-        && report.scanned == 0
-        && visited.len() == snapshot.directories.len();
+    let unchanged =
+        existing && !filters_changed && report.scanned == 0 && snapshot.directories.is_empty();
     if !unchanged {
         if !existing {
             transaction.execute_batch(
@@ -1369,15 +1336,12 @@ pub fn update_with_exclusions(
                  CREATE INDEX directory_blocks ON blocks(directory);",
             )?;
         }
-        // The snapshot covers exactly the selected scope. No second directory
-        // SQL scan, path decoding, or component-prefix check is needed.
-        for id in snapshot.directories.values().map(|directory| directory.id) {
-            if !visited.contains(&id) {
-                clear_postings(&transaction, id, &mut gram_codec, &mut batch)?;
-                transaction.execute("DELETE FROM blocks WHERE directory=?", [id])?;
-                transaction.execute("DELETE FROM children WHERE directory=?", [id])?;
-                transaction.execute("DELETE FROM directories WHERE id=?", [id])?;
-            }
+        for directory in snapshot.directories.into_values() {
+            let id = directory.id;
+            clear_postings(&transaction, id, &mut gram_codec, &mut batch)?;
+            transaction.execute("DELETE FROM blocks WHERE directory=?", [id])?;
+            transaction.execute("DELETE FROM children WHERE directory=?", [id])?;
+            transaction.execute("DELETE FROM directories WHERE id=?", [id])?;
         }
         batch.flush(&transaction)?;
         if !existing {

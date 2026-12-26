@@ -62,7 +62,7 @@ fn snapshot_keeps_raw_sorted_children_even_without_directory_rows() {
         (1, b"".as_slice()),
         (2, b"a"),
         (3, b"a/child"),
-        (4, b"a-other"),
+        (8, b"a-other"),
     ] {
         connection
             .execute(
@@ -77,6 +77,8 @@ fn snapshot_keeps_raw_sorted_children_even_without_directory_rows() {
         (2, b"z_unreadable"),
         (2, b"bad_\xff"),
         (2, b"child"),
+        (5, b"orphan"),
+        (8, b"unreadable"),
     ] {
         connection
             .execute(
@@ -100,11 +102,11 @@ fn snapshot_keeps_raw_sorted_children_even_without_directory_rows() {
             .children
             .is_empty()
     );
+    let full = DirectorySnapshot::load(&connection, b"").unwrap();
+    assert_eq!(full.directories.len(), 4);
+    assert_eq!(full.directories[b"a".as_slice()].children, expected);
     assert_eq!(
-        DirectorySnapshot::load(&connection, b"")
-            .unwrap()
-            .directories
-            .len(),
-        4
+        full.directories[b"a-other".as_slice()].children,
+        [OsString::from("unreadable")]
     );
 }

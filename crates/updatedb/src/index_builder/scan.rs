@@ -568,7 +568,7 @@ fn scan_tree_parallel(
 pub(super) type DirectoryStat = (PathBuf, std::io::Result<Vec<u8>>);
 type StatJob = (usize, Vec<PathBuf>);
 type StatResult = (usize, Vec<DirectoryStat>);
-const STAT_BATCH_SIZE: usize = 32;
+const STAT_BATCH_SIZE: usize = 128;
 
 pub(super) struct StatPool {
     jobs: usize,
@@ -626,10 +626,9 @@ impl StatPool {
         }
         // Only pending siblings/frontier nodes are checked, never descendants
         // of an unchecked ancestor (which could have become a symlink).
-        let paths: Vec<_> = pending.drain(pending.len() - count..).rev().collect();
+        let mut paths = pending.drain(pending.len() - count..).rev();
         // Distribute small frontiers across workers too, not all to one worker.
         let chunk_size = count.div_ceil(self.jobs);
-        let mut paths = paths.into_iter();
         let mut batches = 0;
         while paths.len() > 0 {
             let chunk = paths.by_ref().take(chunk_size).collect();
@@ -655,11 +654,11 @@ impl StatPool {
         results.sort_unstable_by_key(|(offset, _)| *offset);
         // The caller pops the last element, preserving stack traversal order
         // within a batch without a per-path hash/reorder cache.
-        Ok(results
-            .into_iter()
-            .flat_map(|(_, batch)| batch)
-            .rev()
-            .collect())
+        let mut ready = Vec::with_capacity(count);
+        for (_, batch) in results.into_iter().rev() {
+            ready.extend(batch.into_iter().rev());
+        }
+        Ok(ready)
     }
 }
 

@@ -683,13 +683,21 @@ fn init_config(raw_path: &str, force: bool) -> Result<()> {
     let home = platform::home_dir().context("home directory is not set")?;
     let root = quote_toml(home.to_str().context("home directory is not UTF-8")?);
     let example = format!(
-        r#"# Index files default to ~/.config/fs/local/<name>.db.
+        r##"# Index files default to ~/.config/fs/local/<name>.db.
+[filters]
+exclude_dirs = [
+  ".git", "node_modules", "target", ".cache", ".cargo", ".rustup",
+  ".julia", ".conda", "miniconda3", ".venv", "venv", "__pycache__", "site-packages", "renv",
+  ".bun", ".npm", ".pnpm-store", ".node-gyp", "#recycle", "$RECYCLE.BIN", ".Trash", ".Trashes"
+]
+exclude_extensions = ["tmp", "part", "pyc", "pyo", "rlib", "rmeta"]
+exclude_files = [".DS_Store", "Thumbs.db", "desktop.ini", ".directory"]
+
 [[index]]
 name = "files"
 root = {root}
-exclude_dirs = [".git", ".cache", ".cargo", ".rustup", "node_modules", "target"]
 exclude_paths = [".config/fs"]
-"#
+"##
     );
     fs::write(&path, example).with_context(|| format!("failed to write {}", path.display()))?;
     println!("wrote {}", path.display());

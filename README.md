@@ -22,7 +22,7 @@ Linux 还可显式选择 plocate 后端；默认不依赖外部索引工具。
 ```sh
 cargo install --path . --locked
 fs init
-# 编辑 ~/.config/fs/config.toml，设置扫描目录和数据库路径
+# 编辑 ~/.config/fs/config.toml，按需调整扫描目录
 fs updatedb -j 8
 fs locate soil
 fs stats
@@ -229,6 +229,31 @@ fs config set updatedb updatedb.toml
 fs config list
 ```
 
+### 多机同步与离线搜索
+
+每台机器在 `~/.config/fs/local/` 建库。客户端通过 SSH 和 rsync 拉取索引，查询时不联网。
+
+```sh
+# 在每台需要建库的机器上执行
+fs init                  # 按需修改 ~/.config/fs/config.toml
+fs updatedb              # 默认写入 local/<索引名>.db
+
+# 在客户端执行
+fs machine add nas       # 首次同步，nas 是 SSH 别名
+fs machine list          # 列出可用机器和索引
+fs soil                  # 搜索所选机器
+fs -m nas soil           # 只查 NAS；本机用 -m local
+fs sync nas              # 只刷新 NAS 副本
+fs sync                  # 刷新选中的远端
+fs updatedb nas          # 先在 NAS 建库，成功后再同步
+fs machine rm nas        # 只删除客户端副本
+```
+
+- 机器名就是 `~/.config/fs/machines/` 下的目录名，无需注册表。`local` 隐式存在。用 `fs sync select local nas` 或[本地 UI](UI/README.md) 选择默认查询范围。
+- 主机与本机索引同名时，`fs updatedb nas` 更新本机索引，`fs updatedb -- nas` 更新远端。同名索引用 `fs -d nas:docs soil` 区分。挂载路径映射用 `fs config set locate ~/.config/fs/locate.toml` 指定，优先匹配 `主机:索引`。`-c` 和 `FS_CONFIG` 直接使用指定配置。
+- [同步脚本](config/sync.sh) 适用于 macOS / Linux，两端需安装 rsync，SSH 需已验证主机密钥且可免交互登录。只复制远端 `local/` 下的 `*.db`（不含 `stats.db`），不自动删除旧副本。
+- **请在建库完成后同步**，确保源库没有并发写入或未合并的 WAL。同步直接复制文件，不生成 SQLite 快照，也不提供跨库回滚。
+
 ### NAS 建库，Mac 查询
 
 建库与查询可以使用不同配置：NAS 扫描文件并保存数据库，Mac 通过挂载目录读取数据库。
@@ -243,7 +268,7 @@ fs -c config/updatedb_mac.toml updatedb -j 8
 fs -c config/seach.toml locate soil
 # 或先保存配置，以后可省略 -c
 fs config set locate config/seach.toml
-fs config set updatedb config/updatedb_nas.toml
+fs config set updatedb config/updatedb_mac.toml
 ```
 
 使用前须修改 [config/](config/) 中的用户名、扫描目录和数据库路径，并挂载 NAS。Rust 索引的查询配置 `root` 应设为本机挂载路径，`database` 应设为本机可读取的数据库路径。结果、路径过滤及存在性检查均使用查询配置的 `root`，无需重建索引。例如 NAS 建库时为 `/volume1/Researches`，Mac 查询时可改为 `/mnt/y`。

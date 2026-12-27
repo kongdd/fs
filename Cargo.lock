@@ -179,19 +179,20 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "fs"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
  "fs-locate",
  "fs-updatedb",
  "rusqlite",
+ "serde_json",
  "toml",
 ]
 
 [[package]]
 name = "fs-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -208,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "fs-locate"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -222,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "fs-updatedb"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "fs-core",

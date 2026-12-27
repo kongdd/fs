@@ -1,3 +1,5 @@
+mod sync;
+
 use fs_locate::{config, ignore, index_search, platform, search, stats, ui};
 use fs_updatedb::{index_builder, indexer};
 
@@ -13,7 +15,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use config::{Config, EXAMPLE_CONFIG};
+use config::Config;
 use search::SearchOptions;
 
 #[derive(Parser, Debug)]
@@ -41,12 +43,21 @@ enum Commands {
         force: bool,
     },
 
+    /// Add, list or remove local machine caches.
+    Machine {
+        #[command(subcommand)]
+        action: sync::MachineAction,
+    },
+
+    /// Refresh cached indexes over SSH.
+    Sync(sync::Options),
+
     /// Build or update one or more filename indexes.
     #[command(name = "updatedb", visible_alias = "index")]
     Index {
         #[command(subcommand)]
         action: Option<IndexAction>,
-        /// Index names. Omit to update all configured indexes.
+        /// Local index names or a cached SSH host. Use -- HOST to disambiguate.
         #[arg(conflicts_with = "folders")]
         names: Vec<String>,
         /// Scan only this folder and merge its paths into the containing DB. May be repeated.
@@ -249,21 +260,53 @@ fn main() {
 
 fn run() -> Result<()> {
     let args = normalize_implicit_search(env::args_os().collect());
+    let explicit_host = args.iter().rev().nth(1).is_some_and(|arg| arg == "--");
     let mut cli = Cli::parse_from(args);
-    cli.config = resolve_cli_config(cli.config, config_role(&cli.command))?;
+    let env_config = config::env_config_file();
+    let use_defaults = cli.config.is_none() && env_config.is_none();
+    if matches!(cli.command, Commands::Machine { .. } | Commands::Sync(_)) && cli.config.is_some() {
+        bail!("machine and sync use ~/.config/fs; -c is not supported");
+    }
+    let saved = match config_role(&cli.command) {
+        Some(role) if use_defaults => saved_role(role)?,
+        _ => None,
+    };
+    cli.config = pick_config(cli.config, env_config.is_some(), saved);
 
     match cli.command {
         Commands::Init { path, force } => init_config(&path, force),
+        Commands::Machine { action } => sync::machine(action),
+        Commands::Sync(options) => sync::run(options),
         Commands::Index {
             action,
-            names,
+            mut names,
             folders,
             no_progress,
             jobs,
             engine,
         } => {
             let started = Instant::now();
-            let (cfg, _) = Config::load(cli.config.as_deref())?;
+            let path = cli.config.or_else(config::default_config_path);
+            // A remote-only client needs no local config. Never dispatch a local index over SSH.
+            let config = path.as_deref().map(|p| Config::load(Some(p))).transpose()?;
+            if use_defaults
+                && action.is_none()
+                && folders.is_empty()
+                && let [host] = names.as_slice()
+                && (explicit_host
+                    || config
+                        .as_ref()
+                        .is_none_or(|(cfg, _)| cfg.index.iter().all(|i| i.name != *host)))
+            {
+                if host == "local" {
+                    names.clear();
+                } else if sync::update_remote(host, jobs, engine, no_progress)? {
+                    return Ok(());
+                } else if explicit_host {
+                    bail!("unknown machine: {host}");
+                }
+            }
+            let (cfg, _) = config.context("no config found; pass --config PATH or run fs init")?;
             let cfg = cfg.for_update();
             if action.is_some() && !names.is_empty() {
                 bail!("put index names after update/init, not before it");
@@ -345,23 +388,41 @@ fn run() -> Result<()> {
             Ok(())
         }
         Commands::Search(mut options) => {
-            let (cfg, path) = Config::load(cli.config.as_deref())?;
-            let cfg = cfg.for_search();
+            let (cfg, path) = query_config(
+                cli.config.as_deref(),
+                use_defaults,
+                options.machine.as_deref(),
+            )?;
             options.ignored_dirs = ignore::load(&path)?;
             search::search(&cfg, &options)
         }
         Commands::Stats(options) => {
-            let (cfg, _) = Config::load(cli.config.as_deref())?;
-            stats::stats(&cfg.for_search(), &options)
+            let (cfg, _) = query_config(cli.config.as_deref(), use_defaults, None)?;
+            stats::stats(&cfg, &options)
         }
         Commands::Ignore { action } => {
-            let (_, path) = Config::load(cli.config.as_deref())?;
+            let (_, path) = query_config(cli.config.as_deref(), use_defaults, None)?;
             ignore::run(&path, action)
         }
         Commands::Mv { source, target } => move_command(cli.config.as_deref(), &source, &target),
         Commands::Config { action } => config_command(cli.config.as_deref(), action),
         Commands::Doctor => doctor(cli.config.as_deref()),
     }
+}
+
+fn query_config(
+    path: Option<&Path>,
+    discover: bool,
+    host: Option<&str>,
+) -> Result<(Config, PathBuf)> {
+    if discover && let Some(cfg) = sync::discover(path, host)? {
+        return Ok((cfg, roles_path()?.with_file_name("config.toml")));
+    }
+    if host.is_some_and(|h| h != "local") {
+        bail!("machine search requires the default configuration");
+    }
+    let (cfg, path) = Config::load(path)?;
+    Ok((cfg.for_search(), path))
 }
 
 fn config_role(command: &Commands) -> Option<ConfigRole> {
@@ -388,23 +449,6 @@ fn pick_config(
     } else {
         saved
     }
-}
-
-fn resolve_cli_config(
-    explicit: Option<PathBuf>,
-    role: Option<ConfigRole>,
-) -> Result<Option<PathBuf>> {
-    let saved = match role {
-        Some(role) if explicit.is_none() && config::env_config_file().is_none() => {
-            saved_role(role)?
-        }
-        _ => None,
-    };
-    Ok(pick_config(
-        explicit,
-        config::env_config_file().is_some(),
-        saved,
-    ))
 }
 
 fn config_command(config: Option<&Path>, action: ConfigAction) -> Result<()> {
@@ -593,7 +637,7 @@ fn normalize_implicit_search(mut args: Vec<OsString>) -> Vec<OsString> {
     }
     const COMMANDS: &[&str] = &[
         "init", "updatedb", "index", "locate", "search", "stats", "ignore", "config", "mv",
-        "doctor", "help",
+        "doctor", "machine", "sync", "help",
     ];
 
     // Skip global options that may precede the command. This keeps both
@@ -636,8 +680,18 @@ fn init_config(raw_path: &str, force: bool) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    fs::write(&path, EXAMPLE_CONFIG)
-        .with_context(|| format!("failed to write {}", path.display()))?;
+    let home = platform::home_dir().context("home directory is not set")?;
+    let root = quote_toml(home.to_str().context("home directory is not UTF-8")?);
+    let example = format!(
+        r#"# Index files default to ~/.config/fs/local/<name>.db.
+[[index]]
+name = "files"
+root = {root}
+exclude_dirs = [".git", ".cache", ".cargo", ".rustup", "node_modules", "target"]
+exclude_paths = [".config/fs"]
+"#
+    );
+    fs::write(&path, example).with_context(|| format!("failed to write {}", path.display()))?;
     println!("wrote {}", path.display());
     Ok(())
 }

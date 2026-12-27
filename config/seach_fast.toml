@@ -1,4 +1,5 @@
-# Mac query with local database copies: fs -c config/seach_fast.toml locate soil
+# Legacy flat copies only: fs -c config/seach_fast.toml locate soil
+# New installations discover local/ and machines/<host>/ automatically.
 # Query only: use updatedb_nas.toml / updatedb_mac.toml for indexing.
 # Database formats are detected from their headers; no engine setting is needed.
 # Mount NAS /volume1/CMIP6 at /mnt/z before querying.

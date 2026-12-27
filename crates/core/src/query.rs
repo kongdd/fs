@@ -2,6 +2,9 @@ use std::{ffi::OsString, path::PathBuf};
 
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct SearchOptions {
+    /// Search only this machine (local or a registered SSH host).
+    #[arg(short = 'm', long, value_name = "HOST")]
+    pub machine: Option<String>,
     /// Restrict search to named indexes. May be repeated.
     #[arg(short = 'd', long = "index", value_name = "NAME")]
     pub indexes: Vec<String>,

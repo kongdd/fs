@@ -33,10 +33,17 @@ fn explicit_database_and_role_paths_take_precedence() {
 }
 
 #[test]
-fn rejects_missing_or_relative_output_paths() {
-    let missing = CONFIG.replace("outdir = \"D:/fs\"", "");
-    let error = Config::parse(&missing).unwrap_err().to_string();
-    assert!(error.contains("needs database or global outdir"));
+fn default_output_is_local_to_this_machine() {
+    let cfg = Config::parse(&CONFIG.replace("outdir = \"D:/fs\"", "")).unwrap();
+    let home = crate::platform::home_dir().unwrap();
+    assert_eq!(
+        cfg.index[0].database,
+        home.join(".config/fs/local/files.db")
+    );
+}
+
+#[test]
+fn rejects_relative_output_paths() {
     assert!(Config::parse(&CONFIG.replace("D:/fs", "relative")).is_err());
     assert!(Config::parse(&format!("{CONFIG}\ndatabase = \"relative.db\"")).is_err());
 }

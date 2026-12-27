@@ -3,6 +3,16 @@ use anyhow::Result;
 pub use fs_core::index_store::{directory_counts, is_rust_index};
 use fs_core::{config::IndexConfig, index_store::grams, platform::normalize, query::SearchOptions};
 
+/// Recover the indexed root when a copied database has no local mount mapping.
+pub fn index_root(db: &std::path::Path) -> Result<std::path::PathBuf> {
+    use fs_core::{index_store, platform};
+
+    let connection = index_store::open_read(db)?;
+    index_store::validate(&connection)?;
+    let paths = index_store::DirectoryPaths::load(&connection)?;
+    Ok(platform::path_from_bytes(&paths.resolve(Vec::new())?)?.into_owned())
+}
+
 pub struct Query {
     matcher: crate::matching::Query,
     grams: Vec<u32>,

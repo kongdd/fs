@@ -65,11 +65,15 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace --all-targets
       - run: cargo build --locked --release --bin fs
+      - name: Install rsync for the SSH integration test
+        if: runner.os == 'Linux'
+        run: command -v rsync || (sudo apt-get update && sudo apt-get install -y rsync)
       - name: Native CLI integration
         run: |
           BIN=target/release/fs
           if [[ "$RUNNER_OS" == Windows ]]; then BIN="$BIN.exe"; fi
           python tests/integration/test-native.py "$BIN"
+          python tests/integration/test-sync.py "$BIN"
           python tests/integration/test-everything.py "$BIN"
           python tests/integration/test-engine-default.py "$BIN"
       - name: Single-row progress integration

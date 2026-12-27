@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::platform::{portable_absolute, portable_path};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Config {
     pub tools: Tools,
     pub index: Vec<IndexConfig>,
@@ -144,6 +144,15 @@ struct LocalFilters {
     exclude_files: Option<Vec<String>>,
 }
 
+/// A database derived from an index name must stay inside its directory.
+pub fn database_path(directory: &Path, name: &str) -> Result<PathBuf> {
+    if name.trim().is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', ':', '\0'])
+    {
+        bail!("invalid database name: {name:?}");
+    }
+    Ok(portable_path(directory.join(format!("{name}.db"))))
+}
+
 impl Config {
     pub fn load(path: Option<&Path>) -> Result<(Self, PathBuf)> {
         let path = match path {
@@ -162,7 +171,10 @@ impl Config {
 
     fn parse(text: &str) -> Result<Self> {
         let raw: RawConfig = toml::from_str(text)?;
-        let outdir = raw.outdir.map(portable_path);
+        let outdir = raw
+            .outdir
+            .map(portable_path)
+            .or_else(|| crate::platform::home_dir().map(|home| home.join(".config/fs/local")));
         if let Some(path) = &outdir
             && !portable_absolute(path)
         {
@@ -180,15 +192,12 @@ impl Config {
                         Some(path) => portable_path(path),
                         None => {
                             let directory = outdir.as_ref().with_context(|| {
-                                format!("index {} needs database or global outdir", idx.name)
+                                format!(
+                                    "index {} needs a home directory or explicit outdir",
+                                    idx.name
+                                )
                             })?;
-                            if idx.name.trim().is_empty()
-                                || matches!(idx.name.as_str(), "." | "..")
-                                || idx.name.contains(['/', '\\', ':', '\0'])
-                            {
-                                bail!("invalid database name: {:?}", idx.name);
-                            }
-                            portable_path(directory.join(format!("{}.db", idx.name)))
+                            database_path(directory, &idx.name)?
                         }
                     };
                     Ok(IndexConfig {
